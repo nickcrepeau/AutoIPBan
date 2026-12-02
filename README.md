@@ -3,7 +3,7 @@ AutoIPBan is a PowerShell script designed to run on a Windows Server in the back
   
 The program has an import/export functionality if you need to move lists between multiple servers. IPs can be banned manually from the list or by inputting the address. IPs can be whitelisted as well and there is also a protected list of whitelisted IP addresses in the program that you can edit if you open the .ps1 file. By default 1.1.1.1 is the only protected address, search for that and edit the list in $TrustedIPs to add more "protected" addresses (cannot be removed from Whitelist, noted by a * next to the address). The program creates firewall rules and audits those rules automatically within a configurable amount of time. All settings can be changed under the Settings menu.
 
-## Installaion
+## Installation
 Put AutoIPBan.ps1 here:  
 + "C:\ProgramData\AutoIPBan\AutoIPBan.ps1"
 
@@ -13,10 +13,14 @@ Open PowerShell as Administrator and launch AutoIPBan by typing:
 <img width="655" height="333" alt="image" src="https://github.com/user-attachments/assets/274f8db7-37c9-4735-bf49-f8b5f91d300c" />
 
 ## Main Screen
-<img width="1286" height="843" alt="image" src="https://github.com/user-attachments/assets/531f6ab6-cb72-4c52-8ce4-9c66dd4e014c" />
+<img width="1286" height="843" alt="image" src="https://github.com/user-attachments/assets/726e4928-9727-4159-a2f6-7c972f09063a" />
 
 ## Settings
 <img width="366" height="433" alt="image" src="https://github.com/user-attachments/assets/beea0f00-8c6b-4c96-9161-7a3c48ab22c1" />
+
+## Action In Progress
+The program will display a screen similar to this whenever it is catching up on events, importing/exporting, an Audit is occurring, or a Clear All Bans is in progress. The screen will update as the action progresses and will return to the main menu when completed.
+<img width="1286" height="844" alt="image" src="https://github.com/user-attachments/assets/becb6e8a-e676-403f-b0ee-fcc832818b78" />
 
 ## Trusted IPs
 Open C:\ProgramData\AutoIPBan\AutoIPBan.ps1 with Notepad++ or another similar application. Find this line: <b>$TrustedIPs = @(</b>  
