@@ -6,6 +6,30 @@
 $ErrorActionPreference = "Continue"
 
 # ============================================================
+# REQUIRE ADMINISTRATOR PRIVILEGES
+# ============================================================
+
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+
+$principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+
+if (-not $principal.IsInRole(
+    [System.Security.Principal.WindowsBuiltInRole]::Administrator
+)) {
+
+    Add-Type -AssemblyName System.Windows.Forms
+
+    [System.Windows.Forms.MessageBox]::Show(
+        "AutoIPBan must be run as Administrator.`r`n`r`nPlease close the application and restart it using Run as administrator.",
+        "Administrator Privileges Required",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
+    )
+
+    exit 1
+}
+
+# ============================================================
 # HIDE POWERSHELL CONSOLE WINDOW
 # ============================================================
 
@@ -57,10 +81,16 @@ Write-Host "AutoIPBan single-instance protection acquired." `
 $script:Threshold = 10
 $script:WindowMinutes = 1440
 $PollSeconds = 3
-$BatchSize = 50000
+$BatchSize = 1000
 $FirewallAuditMinutes = 5
 $HistoryDays = 30
-$MaxLiveEntries = 500
+$script:FeedLimit = 500
+$script:SecurityLogClearCheckIntervalSeconds = 60
+$script:LastSecurityLogClearCheck = [datetime]::MinValue
+$script:LastSecurityLogClearError = $null
+$script:LastSecurityLogReadError = $null
+$script:LatestSecurityLogClearRecordId = $null
+$script:LastObservedSecurityRecordId = $null
 
 $TrustedIPs = @(
     "1.1.1.1"
@@ -106,7 +136,19 @@ function Test-PublicIPv4 {
 
     $addr = $null
 
+    # REQUIRE STANDARD FOUR-OCTET IPv4 FORMAT
+
+    if ($IP -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+        return $false
+    }
+
     if (-not [System.Net.IPAddress]::TryParse($IP, [ref]$addr)) {
+        return $false
+    }
+
+    # REJECT NONCANONICAL REPRESENTATIONS
+
+    if ($addr.ToString() -ne $IP) {
         return $false
     }
 
@@ -126,8 +168,9 @@ function Test-PublicIPv4 {
         ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or
         ($b[0] -eq 192 -and $b[1] -eq 168) -or
         ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127) -or
-        ($b[0] -eq 192 -and $b[1] -eq 0) -or
-        ($b[0] -eq 192 -and $b[1] -eq 2) -or
+        ($b[0] -eq 192 -and $b[1] -eq 0 -and $b[2] -eq 0) -or
+        ($b[0] -eq 192 -and $b[1] -eq 0 -and $b[2] -eq 2) -or
+        ($b[0] -eq 192 -and $b[1] -eq 88 -and $b[2] -eq 99) -or
         ($b[0] -eq 198 -and ($b[1] -eq 18 -or $b[1] -eq 19)) -or
         ($b[0] -eq 198 -and $b[1] -eq 51 -and $b[2] -eq 100) -or
         ($b[0] -eq 203 -and $b[1] -eq 0 -and $b[2] -eq 113)
@@ -161,13 +204,9 @@ function Save-State {
 
     $mutex = $null
     $mutexHeld = $false
-	
-	$backupInterval = [TimeSpan]::FromHours(1)
+    $saveSucceeded = $false
 
-	$createBackup = (
-		-not (Test-Path $backup) -or
-		((Get-Date) - (Get-Item $backup).LastWriteTime) -ge $backupInterval
-	)
+    $backupInterval = [TimeSpan]::FromHours(1)
 
     try {
 
@@ -189,6 +228,13 @@ function Save-State {
             throw "Unable to acquire state file mutex."
         }
 
+        # CHECK WHETHER A BACKUP IS REQUIRED
+
+        $createBackup = (
+            -not (Test-Path $backup) -or
+            ((Get-Date) - (Get-Item $backup).LastWriteTime) -ge $backupInterval
+        )
+
         # WRITE TO UNIQUE TEMPORARY FILE
 
         $State |
@@ -197,7 +243,7 @@ function Save-State {
                 -Force `
                 -ErrorAction Stop
 
-        # VERIFY THE TEMPORARY XML BEFORE REPLACING STATE
+        # VERIFY TEMPORARY XML
 
         $null = Import-Clixml `
             -Path $temp `
@@ -205,31 +251,42 @@ function Save-State {
 
         # REPLACE EXISTING STATE WITH BACKUP
 
-	if (Test-Path $StateFile) {
+        if (Test-Path $StateFile) {
 
-		if ($createBackup) {
+            if ($createBackup) {
 
-			[System.IO.File]::Replace(
-				$temp,
-				$StateFile,
-				$backup
-			)
+                [System.IO.File]::Replace(
+                    $temp,
+                    $StateFile,
+                    $backup
+                )
 
-			Write-Log "STATE SAVED. HOURLY BACKUP UPDATED."
+                Write-Log "STATE SAVED. HOURLY BACKUP UPDATED."
 
-		}
-		else {
+            }
+            else {
 
-			Move-Item `
-				-Path $temp `
-				-Destination $StateFile `
-				-Force `
-				-ErrorAction Stop
+                $replaceBackup = Join-Path $Folder (
+                    "state-replace-" + [guid]::NewGuid().ToString() + ".tmp"
+                )
 
-			Write-Log "STATE SAVED. HOURLY BACKUP NOT DUE."
+                try {
 
-		}
-	}
+                    [System.IO.File]::Replace(
+                        $temp,
+                        $StateFile,
+                        $replaceBackup
+                    )
+
+                }
+                finally {
+
+                    if (Test-Path $replaceBackup) {
+                        Remove-Item $replaceBackup -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
         else {
 
             Move-Item `
@@ -240,6 +297,7 @@ function Save-State {
             Write-Log "INITIAL STATE FILE CREATED."
         }
 
+        $saveSucceeded = $true
     }
     catch {
 
@@ -247,54 +305,137 @@ function Save-State {
     }
     finally {
 
-        if ($mutexHeld -and $null -ne $mutex) {
-            $mutex.ReleaseMutex()
+        try {
+            if ($mutexHeld -and $null -ne $mutex) {
+                $mutex.ReleaseMutex()
+            }
+        }
+        catch {
+            Write-Log "STATE MUTEX RELEASE ERROR: $_"
         }
 
-        if ($null -ne $mutex) {
-            $mutex.Dispose()
+        try {
+            if ($null -ne $mutex) {
+                $mutex.Dispose()
+            }
+        }
+        catch {
+            Write-Log "STATE MUTEX DISPOSE ERROR: $_"
         }
 
         if (Test-Path $temp) {
             Remove-Item $temp -Force -ErrorAction SilentlyContinue
         }
     }
+
+    return $saveSucceeded
+}
+
+# SECURITY LOG CLEAR DETECTION
+
+function Get-LatestSecurityLogClearTime {
+
+    $script:LatestSecurityLogClearRecordId = $null
+
+    try {
+
+        $clearEvent = Get-WinEvent `
+            -LogName Security `
+            -FilterXPath "*[System[(EventID=1102)]]" `
+            -MaxEvents 1 `
+            -ErrorAction Stop
+
+        $script:LastSecurityLogClearError = $null
+
+        if ($null -ne $clearEvent) {
+
+            $script:LatestSecurityLogClearRecordId = [long]$clearEvent.RecordId
+
+            return [datetime]$clearEvent.TimeCreated
+        }
+
+        return $null
+    }
+    catch {
+
+        if ($_.FullyQualifiedErrorId -like "NoMatchingEventsFound*") {
+            return $null
+        }
+
+        $message = $_.Exception.Message
+
+        if ($script:LastSecurityLogClearError -ne $message) {
+
+            Write-Log "SECURITY LOG CLEAR CHECK ERROR: $message"
+
+            $script:LastSecurityLogClearError = $message
+        }
+
+        return $null
+    }
+}
+
+function Get-LatestSecurityRecordId {
+
+    try {
+
+        $latest = Get-WinEvent `
+            -LogName Security `
+            -MaxEvents 1 `
+            -ErrorAction Stop
+
+        if ($null -eq $latest) {
+            return [long]0
+        }
+
+        return [long]$latest.RecordId
+    }
+    catch {
+
+        if ($_.FullyQualifiedErrorId -like "NoMatchingEventsFound*") {
+            return [long]0
+        }
+
+        throw
+    }
 }
 
 function Initialize-State {
 
+    $latestClearTime = Get-LatestSecurityLogClearTime
+
     if (Test-Path $StateFile) {
 
-            try {
+        try {
 
-			$script:State = Import-Clixml `
-				-Path $StateFile `
-				-ErrorAction Stop
+            $script:State = Import-Clixml `
+                -Path $StateFile `
+                -ErrorAction Stop
 
-			if ($State -isnot [System.Collections.IDictionary]) {
-				throw "State file does not contain a valid state dictionary."
-			}
+            if ($State -isnot [System.Collections.IDictionary]) {
+                throw "State file does not contain a valid state dictionary."
+            }
 
-			Write-Log "STATE FILE SUCCESSFULLY LOADED."
+            Write-Log "STATE FILE SUCCESSFULLY LOADED."
 
-		}
-		catch {
+        }
+        catch {
 
-			$corruptBackup = Join-Path $Folder (
-				"CORRUPTED-STATE-" +
-				(Get-Date -Format "yyyyMMdd-HHmmss") +
-				".xml"
-			)
+            $corruptBackup = Join-Path $Folder (
+                "CORRUPTED-STATE-" +
+                (Get-Date -Format "yyyyMMdd-HHmmss") +
+                ".xml"
+            )
 
-			Copy-Item `
-				-Path $StateFile `
-				-Destination $corruptBackup `
-				-Force
+            Copy-Item `
+                -Path $StateFile `
+                -Destination $corruptBackup `
+                -Force
 
-			Write-Log "FATAL STATE ERROR. ORIGINAL PRESERVED: $corruptBackup"
+            Write-Log "FATAL STATE ERROR. ORIGINAL PRESERVED: $corruptBackup"
 
-			throw "State file is corrupted. Original preserved at $corruptBackup. $($_.Exception.Message)"
-		}
+            throw "State file is corrupted. Original preserved at $corruptBackup. $($_.Exception.Message)"
+        }
 
         foreach ($key in @("Failures", "Banned")) {
             if (-not $State.ContainsKey($key)) {
@@ -310,107 +451,109 @@ function Initialize-State {
             $State.Whitelisted = @()
         }
 
-        Write-Log "EXISTING STATE RESTORED."
+        if (-not $State.ContainsKey("LastRecordId")) {
 
+			$State.LastRecordId = Get-LatestSecurityRecordId
+
+			Write-Log "STATE MIGRATION: INITIAL RECORD ID ESTABLISHED."
+		}
+
+        # MIGRATE OLDER STATE FILES
+
+        if (-not $State.ContainsKey("LastLogClearTime")) {
+            $State.LastLogClearTime = $latestClearTime
+        }
+
+        Write-Log "EXISTING STATE RESTORED."
     }
     else {
 
-        $latest = Get-WinEvent -LogName Security -MaxEvents 1 -ErrorAction Stop
-
-        $script:State = @{
-            LastRecordId = [long]$latest.RecordId
+		$script:State = @{
+			LastRecordId = Get-LatestSecurityRecordId
+            LastLogClearTime = $latestClearTime
             Failures = @{}
             Banned = @{}
             BanHistory = @()
             Whitelisted = @()
         }
 
-        Save-State
         Write-Log "INITIALIZED. HISTORICAL EVENTS IGNORED."
     }
 
-	foreach ($ip in $TrustedIPs) {
-		if ($ip -notin $State.Whitelisted) {
-			$State.Whitelisted += $ip
-		}
-	}
+    # ADD CONFIGURATION-PROTECTED IPs
 
-	# RESTORE SAVED SETTINGS
+    foreach ($ip in $TrustedIPs) {
 
-	if (-not $State.ContainsKey("Settings") -or
-		$null -eq $State.Settings) {
+        if ($ip -notin $State.Whitelisted) {
+            $State.Whitelisted += $ip
+        }
+    }
 
-		$State.Settings = @{}
-	}
+    # RESTORE SAVED SETTINGS
 
-	# INITIALIZE DEFAULT SETTINGS IF MISSING
+    if (-not $State.ContainsKey("Settings") -or
+        $null -eq $State.Settings) {
 
-	$defaultSettings = @{
-		Threshold = 10
-		WindowMinutes = 1440
-		FirewallAuditMinutes = 5
-		InitialAuditDelay = 2
-	}
+        $State.Settings = @{}
+    }
 
-	foreach ($key in $defaultSettings.Keys) {
+    # DEFAULT SETTINGS
 
-		if (-not $State.Settings.ContainsKey($key) -or
-			[int]$State.Settings[$key] -lt 1) {
+    $defaultSettings = @{
+        Threshold = 10
+        WindowMinutes = 1440
+        FirewallAuditMinutes = 5
+        InitialAuditDelay = 2
+    }
 
-			$State.Settings[$key] = $defaultSettings[$key]
-		}
-	}
+    foreach ($key in $defaultSettings.Keys) {
 
-	# RESTORE SETTINGS
+        $settingValue = 0
 
-	$script:Threshold = [int]$State.Settings.Threshold
-	$script:WindowMinutes = [int]$State.Settings.WindowMinutes
+        $validSetting = (
+            $State.Settings.ContainsKey($key) -and
+            [int]::TryParse(
+                [string]$State.Settings[$key],
+                [ref]$settingValue
+            ) -and
+            $settingValue -ge 1
+        )
 
-	$script:FirewallAuditMinutes = [int]$State.Settings.FirewallAuditMinutes
-	$script:InitialAuditDelay = [int]$State.Settings.InitialAuditDelay
+        if (-not $validSetting) {
+            $State.Settings[$key] = $defaultSettings[$key]
+        }
+    }
 
-	# SAVE COMPLETED SETTINGS
+    # RESTORE AND VALIDATE SETTINGS
 
-	Save-State
+    $script:Threshold = [Math]::Min(1000, [Math]::Max(1, [int]$State.Settings.Threshold))
+    $script:WindowMinutes = [Math]::Min(10080, [Math]::Max(1, [int]$State.Settings.WindowMinutes))
+    $script:FirewallAuditMinutes = [Math]::Min(1440, [Math]::Max(1, [int]$State.Settings.FirewallAuditMinutes))
+    $script:InitialAuditDelay = [Math]::Min(1000, [Math]::Max(1, [int]$State.Settings.InitialAuditDelay))
 
-	# FIREWALL AUDIT SETTINGS
+    # SAVE VALIDATED VALUES
 
-	if (-not $State.Settings.ContainsKey("FirewallAuditMinutes")) {
-		$State.Settings.FirewallAuditMinutes = 5
-	}
+    $State.Settings.Threshold = $script:Threshold
+    $State.Settings.WindowMinutes = $script:WindowMinutes
+    $State.Settings.FirewallAuditMinutes = $script:FirewallAuditMinutes
+    $State.Settings.InitialAuditDelay = $script:InitialAuditDelay
 
-	if (-not $State.Settings.ContainsKey("InitialAuditDelay")) {
-		$State.Settings.InitialAuditDelay = 2
-	}
+    # SAVE COMPLETED INITIALIZATION ONCE
 
-	$script:Threshold = [int]$State.Settings.Threshold
-	$script:WindowMinutes = [int]$State.Settings.WindowMinutes
-
-
-	$script:FirewallAuditMinutes = [int]$State.Settings.FirewallAuditMinutes
-	$script:InitialAuditDelay = [int]$State.Settings.InitialAuditDelay
-
-	# PREVENT INVALID INITIAL AUDIT DELAY
-
-	if ($script:InitialAuditDelay -lt 1) {
-		$script:InitialAuditDelay = 1
-	}
-
-	if ($script:InitialAuditDelay -gt 1000) {
-		$script:InitialAuditDelay = 1000
-	}
-
-	$State.Settings.InitialAuditDelay = $script:InitialAuditDelay
-
-	Save-State
+    if (-not (Save-State)) {
+        throw "Unable to save initialized application state. Startup aborted."
+    }
 }
 
-
-
+# FIREWALL BAN
 # FIREWALL BAN
 
 function Add-IPBan {
-    param([string]$IP)
+    param(
+        [string]$IP,
+        [switch]$DeferSave,
+        [hashtable]$KnownFirewallRules
+    )
 
     if (Test-TrustedIP $IP) {
         Write-Log "WHITELISTED IP PROTECTED: $IP"
@@ -423,13 +566,98 @@ function Add-IPBan {
 
     $ruleName = "Auto-IPBan-4625-$IP"
 
-    $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+    # RETRIEVE EXISTING RULES
 
-    if (-not $existing) {
+    if ($PSBoundParameters.ContainsKey('KnownFirewallRules')) {
+
+        if ($KnownFirewallRules.ContainsKey($ruleName)) {
+            $existingRules = @($KnownFirewallRules[$ruleName])
+        }
+        else {
+            $existingRules = @()
+        }
+    }
+    else {
 
         try {
 
-            New-NetFirewallRule `
+            $allFirewallRules = @(
+                Get-NetFirewallRule -ErrorAction Stop
+            )
+
+            $existingRules = @(
+                $allFirewallRules | Where-Object {
+                    $_.Name -eq $ruleName
+                }
+            )
+        }
+        catch {
+            Write-Log "FIREWALL QUERY ERROR: $IP - $_"
+            return $false
+        }
+    }
+
+    # VALIDATE EXISTING RULE
+
+    $repairRequired = ($existingRules.Count -ne 1)
+
+    if ($existingRules.Count -eq 1) {
+
+        try {
+
+            $rule = $existingRules[0]
+
+            $addressFilter = @(
+                Get-NetFirewallAddressFilter `
+                    -AssociatedNetFirewallRule $rule `
+                    -ErrorAction Stop
+            )
+
+            $remoteAddresses = @(
+                $addressFilter | ForEach-Object {
+                    $_.RemoteAddress
+                }
+            )
+
+            $correctAddress = (
+                $remoteAddresses.Count -eq 1 -and
+                [string]$remoteAddresses[0] -eq $IP
+            )
+
+            if (
+                $rule.Enabled -ne "True" -or
+                $rule.Action -ne "Block" -or
+                $rule.Direction -ne "Inbound" -or
+                $rule.Profile -ne "Any" -or
+                $rule.Group -ne $FirewallGroup -or
+                -not $correctAddress
+            ) {
+
+                $repairRequired = $true
+
+                Write-Log "EXISTING FIREWALL RULE INVALID. REPAIR REQUIRED: $IP"
+            }
+        }
+        catch {
+            Write-Log "FIREWALL RULE VALIDATION ERROR: $IP - $_"
+            return $false
+        }
+    }
+
+    # REPAIR OR CREATE FIREWALL RULE
+
+    if ($repairRequired) {
+
+        try {
+
+            foreach ($existingRule in $existingRules) {
+
+                Remove-NetFirewallRule `
+                    -InputObject $existingRule `
+                    -ErrorAction Stop
+            }
+
+            $newRule = New-NetFirewallRule `
                 -Name $ruleName `
                 -DisplayName "Auto IP Ban - $IP" `
                 -Group $FirewallGroup `
@@ -438,7 +666,13 @@ function Add-IPBan {
                 -RemoteAddress $IP `
                 -Profile Any `
                 -Enabled True `
-                -ErrorAction Stop | Out-Null
+                -ErrorAction Stop
+
+            # UPDATE PRELOADED INVENTORY
+
+            if ($PSBoundParameters.ContainsKey('KnownFirewallRules')) {
+                $KnownFirewallRules[$ruleName] = @($newRule)
+            }
 
             $State.BanHistory += [PSCustomObject]@{
                 IP = $IP
@@ -453,14 +687,51 @@ function Add-IPBan {
             return $false
         }
     }
+    else {
+
+        Write-Log "EXISTING FIREWALL BAN VERIFIED: $IP"
+    }
+
+    # UPDATE BAN STATE
 
     $State.Banned[$IP] = Get-Date
-    Save-State
+
+    if (-not $DeferSave) {
+
+        if (-not (Save-State)) {
+
+            Write-Log "CRITICAL: BAN CREATED BUT STATE SAVE FAILED: $IP"
+
+            $script:StateSaveFailed = $true
+            $script:Monitoring = $false
+
+            if ($null -ne $script:MonitorTimer) {
+                $script:MonitorTimer.Stop()
+            }
+
+            if ($null -ne $toggleButton) {
+                $toggleButton.Text = "RESTART REQUIRED"
+                $toggleButton.Enabled = $false
+            }
+
+            if ($null -ne $status) {
+                $status.Text = "STATE SAVE FAILED - RESTART REQUIRED"
+                $status.ForeColor = [System.Drawing.Color]::Red
+            }
+
+            [System.Windows.Forms.MessageBox]::Show(
+                "The firewall ban was created, but AutoIPBan could not save its state.`r`n`r`nMonitoring has been stopped. Please close and restart AutoIPBan.",
+                "Critical State Save Failure",
+                "OK",
+                "Error"
+            )
+
+            return $false
+        }
+    }
 
     return $true
 }
-
-
 
 function Audit-FirewallBans {
 
@@ -469,6 +740,10 @@ function Audit-FirewallBans {
     $expectedRules = @{}
     $auditFailed = $false
     $auditWarning = $false
+
+    # BUILD EXPECTED RULE LIST
+
+    $validIPs = @()
 
     foreach ($ip in @($State.Banned.Keys)) {
 
@@ -481,151 +756,264 @@ function Audit-FirewallBans {
         }
 
         $ruleName = "Auto-IPBan-4625-$ip"
+
         $expectedRules[$ruleName] = $true
-
-        try {
-
-            $rules = @(
-                Get-NetFirewallRule `
-                    -Name $ruleName `
-                    -ErrorAction Stop
-            )
-
-            $repairRequired = $false
-
-            # MISSING OR DUPLICATE RULES
-
-            if ($rules.Count -ne 1) {
-
-                $repairRequired = $true
-
-                if ($rules.Count -eq 0) {
-                    Write-Log "AUDIT MISSING RULE: $ip"
-                }
-                else {
-                    Write-Log "AUDIT DUPLICATE RULES FOUND: $ip COUNT=$($rules.Count)"
-                }
-            }
-            else {
-
-                $rule = $rules[0]
-
-                $addressFilter = @(
-                    Get-NetFirewallAddressFilter `
-                        -AssociatedNetFirewallRule $rule `
-                        -ErrorAction Stop
-                )
-
-                $remoteAddresses = @(
-                    $addressFilter | ForEach-Object {
-                        $_.RemoteAddress
-                    }
-                )
-
-                $correctAddress = (
-                    $remoteAddresses.Count -eq 1 -and
-                    [string]$remoteAddresses[0] -eq $ip
-                )
-
-                if (
-                    $rule.Enabled -ne "True" -or
-                    $rule.Action -ne "Block" -or
-                    $rule.Direction -ne "Inbound" -or
-                    $rule.Profile -ne "Any" -or
-                    $rule.Group -ne $FirewallGroup -or
-                    -not $correctAddress
-                ) {
-
-                    $repairRequired = $true
-
-                    Write-Log "AUDIT INCORRECT RULE: $ip"
-                }
-            }
-
-            # REPAIR MISSING, INCORRECT OR DUPLICATE RULES
-
-            if ($repairRequired) {
-
-                Write-Log "AUDIT REPAIR STARTED: $ip"
-
-                foreach ($existingRule in $rules) {
-
-                    Remove-NetFirewallRule `
-                        -InputObject $existingRule `
-                        -ErrorAction Stop
-                }
-
-                New-NetFirewallRule `
-                    -Name $ruleName `
-                    -DisplayName "Auto IP Ban - $ip" `
-                    -Group $FirewallGroup `
-                    -Direction Inbound `
-                    -Action Block `
-                    -RemoteAddress $ip `
-                    -Profile Any `
-                    -Enabled True `
-                    -ErrorAction Stop | Out-Null
-
-                Write-Log "AUDIT REPAIR SUCCESSFUL: $ip"
-            }
-        }
-        catch {
-
-            $auditFailed = $true
-
-            Write-Log "AUDIT REPAIR FAILED: IP=$ip ERROR=$_"
-        }
+        $validIPs += $ip
     }
 
-    # CHECK FOR UNEXPECTED RULES
+    # RETRIEVE ALL AUTOBAN RULES IN ONE QUERY
+
+    $rulesByName = @{}
+    $expectedInventoryFailed = $false
 
     try {
 
-        $managedRules = @(
+        $expectedFirewallRules = @(
             Get-NetFirewallRule `
-                -Group $FirewallGroup `
+                -Name "Auto-IPBan-4625-*" `
                 -ErrorAction Stop
         )
 
-        foreach ($rule in $managedRules) {
+        foreach ($rule in $expectedFirewallRules) {
 
-            if (-not $expectedRules.ContainsKey($rule.Name)) {
-
-                $auditWarning = $true
-
-                Write-Log "AUDIT WARNING: UNEXPECTED FIREWALL RULE FOUND: $($rule.Name)"
+            if (-not $rulesByName.ContainsKey($rule.Name)) {
+                $rulesByName[$rule.Name] = @()
             }
+
+            $rulesByName[$rule.Name] += $rule
+        }
+
+        Write-Log "AUTOBAN FIREWALL RULES RETRIEVED: $($expectedFirewallRules.Count)"
+    }
+	catch {
+
+		if ($_.FullyQualifiedErrorId -like "NoMatchingRulesFound*") {
+			Write-Log "NO EXISTING AUTOBAN FIREWALL RULES FOUND."
+		}
+		else {
+			$auditFailed = $true
+			$expectedInventoryFailed = $true
+			Write-Log "AUTOBAN FIREWALL INVENTORY ERROR: $_"
+		}
+	}
+	
+    # RETRIEVE MANAGED FIREWALL GROUP
+
+    $managedRules = @()
+    $groupInventoryFailed = $false
+
+    try {
+
+        $allFirewallRules = @(
+            Get-NetFirewallRule -ErrorAction Stop
+        )
+
+        $managedRules = @(
+            $allFirewallRules | Where-Object {
+                $_.Group -eq $FirewallGroup
+            }
+        )
+
+        Write-Log "MANAGED FIREWALL RULES RETRIEVED: $($managedRules.Count)"
+
+        if ($managedRules.Count -eq 0) {
+            Write-Log "NO MANAGED FIREWALL RULES FOUND."
         }
     }
     catch {
 
         $auditFailed = $true
+        $groupInventoryFailed = $true
 
         Write-Log "FIREWALL GROUP AUDIT ERROR: $_"
     }
 
-	# UPDATE FIREWALL AUDIT RESULT
+    # AUDIT EACH BANNED IP
 
-	if ($auditFailed) {
+    if (-not $expectedInventoryFailed) {
 
-		$script:FirewallAuditResult = "FAILED"
+        foreach ($ip in $validIPs) {
 
-		Write-Log "FIREWALL AUDIT COMPLETED WITH ERRORS."
+            $ruleName = "Auto-IPBan-4625-$ip"
+
+            try {
+
+                $rules = @()
+
+                if ($rulesByName.ContainsKey($ruleName)) {
+                    $rules = @($rulesByName[$ruleName])
+                }
+
+                $repairRequired = $false
+
+                # MISSING OR DUPLICATE RULES
+
+                if ($rules.Count -ne 1) {
+
+                    $repairRequired = $true
+
+                    if ($rules.Count -eq 0) {
+                        Write-Log "AUDIT MISSING RULE: $ip"
+                    }
+                    else {
+                        Write-Log "AUDIT DUPLICATE RULES FOUND: $ip COUNT=$($rules.Count)"
+                    }
+                }
+                else {
+
+                    $rule = $rules[0]
+
+                    $addressFilter = @(
+                        Get-NetFirewallAddressFilter `
+                            -AssociatedNetFirewallRule $rule `
+                            -ErrorAction Stop
+                    )
+
+                    $remoteAddresses = @(
+                        $addressFilter | ForEach-Object {
+                            $_.RemoteAddress
+                        }
+                    )
+
+                    $correctAddress = (
+                        $remoteAddresses.Count -eq 1 -and
+                        [string]$remoteAddresses[0] -eq $ip
+                    )
+
+                    if (
+                        $rule.Enabled -ne "True" -or
+                        $rule.Action -ne "Block" -or
+                        $rule.Direction -ne "Inbound" -or
+                        $rule.Profile -ne "Any" -or
+                        $rule.Group -ne $FirewallGroup -or
+                        -not $correctAddress
+                    ) {
+
+                        $repairRequired = $true
+
+                        Write-Log "AUDIT INCORRECT RULE: $ip"
+                    }
+                }
+
+                # REPAIR MISSING, INCORRECT OR DUPLICATE RULES
+
+                if ($repairRequired) {
+
+                    Write-Log "AUDIT REPAIR STARTED: $ip"
+
+                    foreach ($existingRule in $rules) {
+
+                        Remove-NetFirewallRule `
+                            -InputObject $existingRule `
+                            -ErrorAction Stop
+                    }
+
+                    New-NetFirewallRule `
+                        -Name $ruleName `
+                        -DisplayName "Auto IP Ban - $ip" `
+                        -Group $FirewallGroup `
+                        -Direction Inbound `
+                        -Action Block `
+                        -RemoteAddress $ip `
+                        -Profile Any `
+                        -Enabled True `
+                        -ErrorAction Stop | Out-Null
+
+                    Write-Log "AUDIT REPAIR SUCCESSFUL: $ip"
+                }
+            }
+            catch {
+
+                $auditFailed = $true
+
+                Write-Log "AUDIT REPAIR FAILED: IP=$ip ERROR=$_"
+            }
+        }
+    }
+
+    # CHECK FOR UNEXPECTED RULES
+
+    if (-not $groupInventoryFailed) {
+
+        foreach ($rule in $managedRules) {
+
+            if (-not $expectedRules.ContainsKey($rule.Name)) {
+
+                if ($rule.Name -match '^Auto-IPBan-4625-(?<IP>\d{1,3}(?:\.\d{1,3}){3})$') {
+
+                    $orphanIP = $Matches['IP']
+
+                    if (($orphanIP -in @($State.Whitelisted)) -or
+                        (-not $State.Banned.ContainsKey($orphanIP))) {
+
+                        try {
+
+                            Remove-NetFirewallRule -InputObject $rule -ErrorAction Stop
+
+                            Write-Log "AUDIT: REMOVED ORPHANED FIREWALL RULE FOR $orphanIP"
+
+                        }
+                        catch {
+
+                            $auditWarning = $true
+
+                            Write-Log "AUDIT WARNING: FAILED TO REMOVE ORPHANED FIREWALL RULE FOR $orphanIP. $($_.Exception.Message)"
+                        }
+                    }
+                    else {
+
+                        $auditWarning = $true
+
+                        Write-Log "AUDIT WARNING: UNEXPECTED FIREWALL RULE FOUND: $($rule.Name)"
+                    }
+                }
+                else {
+
+                    $auditWarning = $true
+
+                    Write-Log "AUDIT WARNING: UNEXPECTED FIREWALL RULE FOUND: $($rule.Name)"
+                }
+            }
+        }
 	}
-	elseif ($auditWarning) {
 
-		$script:FirewallAuditResult = "WARNING"
+    # UPDATE FIREWALL AUDIT RESULT
 
-		Write-Log "FIREWALL AUDIT COMPLETED WITH WARNINGS."
-	}
-	else {
+    if ($auditFailed) {
 
-		$script:FirewallAuditResult = "OK"
+        $script:FirewallAuditResult = "FAILED"
 
-		Write-Log "FIREWALL AUDIT COMPLETED SUCCESSFULLY."
-	}
+        Write-Log "FIREWALL AUDIT COMPLETED WITH ERRORS."
+    }
+    elseif ($auditWarning) {
 
-	Update-FirewallAuditDisplay
+        $script:FirewallAuditResult = "WARNING"
+
+        Write-Log "FIREWALL AUDIT COMPLETED WITH WARNINGS."
+    }
+    else {
+
+        $script:FirewallAuditResult = "OK"
+
+        Write-Log "FIREWALL AUDIT COMPLETED SUCCESSFULLY."
+    }
+	
+    switch ($script:FirewallAuditResult) {
+
+        "OK" {
+            Add-ActivityFeed -Category "AUDIT OK" -Message "Firewall audit completed successfully."
+        }
+
+        "WARNING" {
+            Add-ActivityFeed -Category "AUDIT WARNING" -Message "Firewall audit completed with warnings."
+        }
+
+        "FAILED" {
+            Add-ActivityFeed -Category "AUDIT ERROR" -Message "Firewall audit completed with errors."
+        }
+    }
+
+    Update-FirewallAuditDisplay
 }
 
 # FIREWALL AUDIT COUNTDOWN DISPLAY
@@ -695,7 +1083,7 @@ $form = New-Object System.Windows.Forms.Form
 
 $form.Text = "AutoIPBan - Security Monitor"
 $form.Size = New-Object System.Drawing.Size(1300,850)
-$form.MinimumSize = New-Object System.Drawing.Size(1150,750)
+$form.MinimumSize = New-Object System.Drawing.Size(1300,750)
 $form.StartPosition = "CenterScreen"
 $form.BackColor = [System.Drawing.Color]::FromArgb(20,27,38)
 $form.ForeColor = [System.Drawing.Color]::White
@@ -851,78 +1239,6 @@ $whiteList.IntegralHeight = $false
 
 $form.Controls.Add($whiteList)
 
-# OWNER DRAW - BOLD CONFIGURATION-PROTECTED IPs
-
-$whiteList.Add_DrawItem({
-
-    param($sender, $e)
-
-    if ($e.Index -lt 0) {
-        return
-    }
-
-    $ip = [string]$sender.Items[$e.Index]
-
-    $isSelected = (
-        ($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0
-    )
-
-    if ($isSelected) {
-        $e.Graphics.FillRectangle(
-            [System.Drawing.SystemBrushes]::Highlight,
-            $e.Bounds
-        )
-    }
-    else {
-        $e.Graphics.FillRectangle(
-            [System.Drawing.SystemBrushes]::Window,
-            $e.Bounds
-        )
-    }
-
-    # PROTECTED IPs ARE BOLD
-
-    if ($ip -in $TrustedIPs) {
-
-        $font = New-Object System.Drawing.Font(
-            "Consolas", 10, [System.Drawing.FontStyle]::Bold
-        )
-
-    }
-    else {
-
-        $font = New-Object System.Drawing.Font(
-            "Consolas", 10, [System.Drawing.FontStyle]::Regular
-        )
-
-    }
-
-    if ($isSelected) {
-        $brush = [System.Drawing.SystemBrushes]::HighlightText
-    }
-    else {
-        $brush = [System.Drawing.SystemBrushes]::WindowText
-    }
-
-    try {
-
-        $e.Graphics.DrawString(
-            $ip,
-            $font,
-            $brush,
-            $e.Bounds.X + 2,
-            $e.Bounds.Y + 2
-        )
-
-    }
-    finally {
-        $font.Dispose()
-    }
-
-    $e.DrawFocusRectangle()
-
-})
-
 # BAN LIST - MULTI COLUMNS
 
 $banList = New-Object System.Windows.Forms.ListBox
@@ -942,7 +1258,7 @@ $form.Controls.Add($banList)
 
 # LIVE ACTIVITY TITLE
 
-$feedTitle = New-GUILabel "LIVE LOGIN ACTIVITY" 25 365 600 30 15
+$feedTitle = New-GUILabel "LIVE SECURITY ACTIVITY" 25 365 600 30 15
 $feedTitle.Font = New-Object System.Drawing.Font(
     "Segoe UI",14,[System.Drawing.FontStyle]::Bold
 )
@@ -979,7 +1295,8 @@ $grid.DefaultCellStyle.SelectionForeColor = [System.Drawing.Color]::White
 $grid.Font = New-Object System.Drawing.Font("Consolas",9)
 
 $columns = @(
-    "Time",
+    "RecordID",
+    "DateTime",
     "EventID",
     "Status",
     "SourceIP",
@@ -992,12 +1309,26 @@ foreach ($column in $columns) {
     $grid.Columns.Add($column,$column) | Out-Null
 }
 
+$grid.Columns["Username"].HeaderText = "DETAILS"
+
+# RECORD ID COLUMN FORMATTING
+
+$grid.Columns["RecordID"].AutoSizeMode = "None"
+$grid.Columns["RecordID"].Width = 90
+
+$grid.Columns["RecordID"].DefaultCellStyle.Alignment =
+    [System.Windows.Forms.DataGridViewContentAlignment]::MiddleRight
+
+$grid.Columns["RecordID"].HeaderCell.Style.Alignment =
+    [System.Windows.Forms.DataGridViewContentAlignment]::MiddleRight
+
 $form.Controls.Add($grid)
 
 # LOGIN FEED
 
 function Add-LoginFeed {
     param(
+        [string]$RecordID = "",
         [string]$Time,
         [int]$EventID,
         [string]$IP,
@@ -1015,6 +1346,7 @@ function Add-LoginFeed {
 
     $grid.Rows.Insert(
         0,
+        $RecordID,
         $Time,
         $EventID,
         $eventStatus,
@@ -1045,8 +1377,12 @@ function Add-LoginFeed {
 function Add-BanNotification {
     param([string]$IP)
 
-    $index = $grid.Rows.Add(
-        (Get-Date -Format "HH:mm:ss"),
+    # INSERT NEWEST NOTIFICATION DIRECTLY AT TOP
+
+    $grid.Rows.Insert(
+        0,
+        "",
+        (Get-Date -Format "yyyy-MM-dd HH:mm:ss"),
         "",
         "BANNED!!!",
         $IP,
@@ -1055,14 +1391,77 @@ function Add-BanNotification {
         "$Threshold/$Threshold"
     )
 
-    $grid.Rows[$index].DefaultCellStyle.ForeColor = [System.Drawing.Color]::Red
-    $grid.Rows[$index].DefaultCellStyle.Font = New-Object System.Drawing.Font(
-        "Consolas",9,[System.Drawing.FontStyle]::Bold
+    $row = $grid.Rows[0]
+
+    $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::Red
+    $row.DefaultCellStyle.Font = New-Object System.Drawing.Font("Consolas", 9, [System.Drawing.FontStyle]::Bold)
+
+    # ENFORCE FEED LIMIT
+
+    while ($grid.Rows.Count -gt $script:FeedLimit) {
+        $grid.Rows.RemoveAt($grid.Rows.Count - 1)
+    }
+}
+
+# GENERAL SECURITY ACTIVITY FEED
+
+function Add-ActivityFeed {
+    param(
+        [string]$Category,
+        [string]$Message,
+        [string]$IP = ""
+    )
+
+    $grid.Rows.Insert(
+        0,
+        "",
+        (Get-Date -Format "yyyy-MM-dd HH:mm:ss"),
+        "",
+        $Category,
+        $IP,
+        $Message,
+        "",
+        ""
+    )
+
+    $row = $grid.Rows[0]
+
+    switch ($Category) {
+
+        { $_ -match "SUCCESS|COMPLETED|ADDED|UNBANNED|AUDIT OK|BANS CLEARED" } {
+            $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::LightGreen
+            break
+        }
+
+        { $_ -match "WARNING|PAUSED" } {
+            $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::Orange
+            break
+        }
+
+        { $_ -match "ERROR|FAILED" } {
+            $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::Red
+            break
+        }
+
+        { $_ -match "BANNED|REMOVED|MANUAL BAN" } {
+            $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::Salmon
+            break
+        }
+
+        default {
+            $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::Silver
+        }
+    }
+
+    $row.DefaultCellStyle.Font = New-Object System.Drawing.Font(
+        "Consolas", 9, [System.Drawing.FontStyle]::Bold
     )
 
     while ($grid.Rows.Count -gt $script:FeedLimit) {
         $grid.Rows.RemoveAt($grid.Rows.Count - 1)
     }
+
+    return $row
 }
 
 # UPDATE IP LISTS
@@ -1115,24 +1514,77 @@ function Remove-IPBan {
     $ruleName = "Auto-IPBan-4625-$IP"
 
     try {
-        $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+        $rule = $null
+
+        try {
+            $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction Stop
+        }
+        catch {
+            if ($_.FullyQualifiedErrorId -notlike "NoMatchingRulesFound*") {
+                throw
+            }
+        }
 
         if ($rule) {
             Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop
         }
 
-        if ($State.Banned.ContainsKey($IP)) {
-            $State.Banned.Remove($IP)
+		# PRESERVE STATE FOR POSSIBLE SAVE ROLLBACK
+
+		$hadBan = $State.Banned.ContainsKey($IP)
+		$previousBanTime = $null
+
+		if ($hadBan) {
+			$previousBanTime = $State.Banned[$IP]
+		}
+
+		$hadFailures = $State.Failures.ContainsKey($IP)
+		$previousFailures = $null
+
+		if ($hadFailures) {
+			$previousFailures = @($State.Failures[$IP])
+		}
+
+		# REMOVE BAN AND FAILURE STATE
+
+		if ($hadBan) {
+			$State.Banned.Remove($IP)
+		}
+
+		if ($hadFailures) {
+			$State.Failures.Remove($IP)
+		}
+		
+        if (-not (Save-State)) {
+
+            # RESTORE PREVIOUS IN-MEMORY STATE
+
+            if ($hadBan) {
+                $State.Banned[$IP] = $previousBanTime
+            }
+
+            if ($hadFailures) {
+                $State.Failures[$IP] = @($previousFailures)
+            }
+
+            Write-Log "UNBAN WARNING: FIREWALL RULE REMOVED BUT STATE SAVE FAILED FOR $IP. PREVIOUS STATE RESTORED IN MEMORY."
+
+            Update-IPLists
+
+            [System.Windows.Forms.MessageBox]::Show(
+                "The firewall rule was removed, but the change could not be saved.`n`nThe previous ban has been restored in memory. The next firewall audit will attempt to restore its firewall protection.",
+                "Unban Save Failed",
+                "OK",
+                "Warning"
+            )
+
+            return
         }
 
-        if ($State.Failures.ContainsKey($IP)) {
-            $State.Failures.Remove($IP)
-        }
-
-        Save-State
         Update-IPLists
-
+		
         Write-Log "IP UNBANNED: $IP"
+		Add-ActivityFeed -Category "BAN REMOVED" -Message "IP address manually unbanned." -IP $IP
 
         [System.Windows.Forms.MessageBox]::Show(
             "$IP has been unbanned.",
@@ -1180,38 +1632,71 @@ function Clear-AllBans {
         return
     }
 
+    $overlayStarted = $false
+    $previousAuditMessage = $auditMessage.Text
+
     try {
 
-        # REMOVE ALL RULES IN THE AUTOBAN FIREWALL GROUP
+        # SHOW PROGRESS OVERLAY
 
-        $rules = @(
-            Get-NetFirewallRule `
-                -Group $FirewallGroup `
-                -ErrorAction Stop
-        )
+        $overlayStarted = $true
+        Update-ImportProgress "CLEARING ALL FIREWALL BANS..."
 
-        foreach ($rule in $rules) {
+        # GET ALL AUTOBAN FIREWALL RULES
+
+        try {
+
+            $allFirewallRules = @(
+                Get-NetFirewallRule -ErrorAction Stop
+            )
+
+            $rules = @(
+                $allFirewallRules | Where-Object {
+                    $_.Group -eq $FirewallGroup
+                }
+            )
+
+        }
+        catch {
+            throw
+        }
+
+        $ruleCount = $rules.Count
+
+        # REMOVE ALL RULES IN ONE OPERATION
+
+        if ($ruleCount -gt 0) {
+
+            Update-ImportProgress "REMOVING $ruleCount FIREWALL RULES..."
 
             Remove-NetFirewallRule `
-                -InputObject $rule `
+                -InputObject $rules `
                 -ErrorAction Stop
         }
 
         # CLEAR SAVED BAN AND FAILURE DATA
 
+        Update-ImportProgress "CLEARING BAN STATE AND FAILURE COUNTERS..."
+
         $State.Banned.Clear()
         $State.Failures.Clear()
 
-        Save-State
+        if (-not (Save-State)) {
+            throw "Unable to save the cleared ban state."
+        }
 
-        Update-IPLists
+        # UPDATE GUI
+
+        Update-ImportProgress "UPDATING DISPLAY..."
+
         Update-GUIStatistics
 
-        Write-Log "ALL AUTOBAN FIREWALL RULES REMOVED. BAN STATE CLEARED."
+        Write-Log "ALL AUTOBAN FIREWALL RULES REMOVED. BAN STATE CLEARED. RULES REMOVED: $ruleCount."
+		Add-ActivityFeed -Category "BANS CLEARED" -Message "All bans cleared successfully. Firewall rules removed: $ruleCount. Failure counters reset."
 
         [System.Windows.Forms.MessageBox]::Show(
             "All bans have been successfully cleared!`n`n" +
-            "Firewall rules removed: $($rules.Count)`n" +
+            "Firewall rules removed: $ruleCount`n" +
             "Banned IP list cleared.`n" +
             "Failure counters reset.`n" +
             "Whitelist preserved.",
@@ -1224,6 +1709,7 @@ function Clear-AllBans {
     catch {
 
         Write-Log "CLEAR ALL BANS ERROR: $_"
+		Add-ActivityFeed -Category "CLEAR BANS FAILED" -Message "Unable to clear all bans: $_"
 
         [System.Windows.Forms.MessageBox]::Show(
             "Unable to complete the clear operation.`n`n" +
@@ -1233,6 +1719,16 @@ function Clear-AllBans {
             "OK",
             "Error"
         )
+    }
+    finally {
+
+        # RESTORE ORIGINAL AUDIT DISPLAY
+
+        if ($overlayStarted) {
+
+            $auditOverlay.Visible = $false
+            $auditMessage.Text = $previousAuditMessage
+        }
     }
 }
 
@@ -1264,31 +1760,76 @@ function Add-TrustedIP {
     }
 
     try {
-        $State.Whitelisted += $IP
+		$State.Whitelisted += $IP
+
+		if (-not (Save-State)) {
+
+			$State.Whitelisted = @(
+				$State.Whitelisted | Where-Object { $_ -ne $IP }
+			)
+
+			Write-Log "WHITELIST FAILED: STATE SAVE FAILED FOR $IP"
+
+			[System.Windows.Forms.MessageBox]::Show(
+				"The whitelist change could not be saved. No firewall changes were made.",
+				"State Save Failed",
+				"OK",
+				"Error"
+			)
+
+			return
+		}
 
         $ruleName = "Auto-IPBan-4625-$IP"
-        $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
 
-        if ($rule) {
-            Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop
+        $allFirewallRules = @(
+            Get-NetFirewallRule -ErrorAction Stop
+        )
+
+        $matchingRules = @(
+            $allFirewallRules | Where-Object {
+                $_.Name -eq $ruleName
+            }
+        )
+
+        if ($matchingRules.Count -gt 0) {
+            Remove-NetFirewallRule -InputObject $matchingRules -ErrorAction Stop
         }
 
-        if ($State.Banned.ContainsKey($IP)) {
-            $State.Banned.Remove($IP)
-        }
+		if ($State.Banned.ContainsKey($IP)) {
+			$State.Banned.Remove($IP)
+		}
 
-        if ($State.Failures.ContainsKey($IP)) {
-            $State.Failures.Remove($IP)
-        }
+		if ($State.Failures.ContainsKey($IP)) {
+			$State.Failures.Remove($IP)
+		}
 
-        Save-State
-        Update-IPLists
+		$cleanupStateSaved = Save-State
+		Update-IPLists
+
+        if (-not $cleanupStateSaved) {
+
+            Write-Log "WARNING: WHITELIST SAVED BUT BAN CLEANUP STATE SAVE FAILED: $IP"
+
+            Add-ActivityFeed -Category "WHITELIST WARNING" -Message "IP was whitelisted, but ban cleanup state could not be saved." -IP $IP
+
+            [System.Windows.Forms.MessageBox]::Show(
+                "$IP was successfully added to the whitelist.`r`n`r`nHowever, the ban cleanup changes could not be saved.`r`n`r`nThe whitelist is protected, but stale ban or failure records may reappear after restarting AutoIPBan.",
+                "Whitelist Added - Cleanup Warning",
+                "OK",
+                "Warning"
+            )
+
+            return
+        }
 
         Write-Log "IP ADDED TO WHITELIST: $IP"
 
+        Add-ActivityFeed -Category "WHITELIST ADDED" -Message "IP address added to whitelist." -IP $IP
+
         [System.Windows.Forms.MessageBox]::Show(
-            "$IP has been added to the whitelist.",
-            "AutoIPBan",
+            "$IP has been successfully added to the whitelist.",
+            "Whitelist Added",
             "OK",
             "Information"
         )
@@ -1296,12 +1837,21 @@ function Add-TrustedIP {
     catch {
         Write-Log "WHITELIST ERROR: $IP - $_"
 
-        [System.Windows.Forms.MessageBox]::Show(
-            "Unable to update $IP.`n$_",
-            "AutoIPBan Error",
-            "OK",
-            "Error"
+        $message = (
+            "$IP may have been successfully added to the whitelist, " +
+            "but firewall cleanup encountered an error.`r`n`r`n" +
+            "Please check the firewall rules for this address.`r`n`r`n" +
+            "$_"
         )
+
+        [System.Windows.Forms.MessageBox]::Show(
+            $message,
+            "Whitelist Cleanup Warning",
+            "OK",
+            "Warning"
+        )
+
+        Update-IPLists
     }
 }
 
@@ -1324,16 +1874,33 @@ function Remove-TrustedIP {
         return
     }
 
+    $previousWhitelist = @($State.Whitelisted)
+
     $State.Whitelisted = @(
         $State.Whitelisted | Where-Object { $_ -ne $IP }
     )
 
-    Save-State
+    if (-not (Save-State)) {
+
+        $State.Whitelisted = $previousWhitelist
+
+        Write-Log "WHITELIST REMOVAL FAILED: STATE SAVE FAILED FOR $IP"
+
+        [System.Windows.Forms.MessageBox]::Show(
+            "The whitelist change could not be saved. The IP remains whitelisted.",
+            "State Save Failed",
+            "OK",
+            "Error"
+        )
+
+        return
+    }
+
     Update-IPLists
 
     Write-Log "IP REMOVED FROM WHITELIST: $IP"
+	Add-ActivityFeed -Category "WHITELIST REMOVED" -Message "IP address removed from whitelist." -IP $IP
 }
-
 
 # ============================================================
 # IMPORT / EXPORT IP LISTS
@@ -1350,7 +1917,25 @@ function Export-IPLists {
         return
     }
 
+    $overlayStarted = $false
+
     try {
+
+        # SHOW EXPORT OVERLAY
+
+        Update-ImportProgress (
+            "IP LIST EXPORT IN PROGRESS`r`n`r`n" +
+            "Preparing exported IP lists. Please wait..."
+        )
+
+        $overlayStarted = $true
+
+        # PREPARE EXPORT DATA
+
+        Update-ImportProgress (
+            "IP LIST EXPORT IN PROGRESS`r`n`r`n" +
+            "Collecting whitelist and banned IP addresses..."
+        )
 
         $exportData = [PSCustomObject]@{
             Version = 1
@@ -1369,11 +1954,21 @@ function Export-IPLists {
             )
         }
 
+        # WRITE EXPORT FILE
+
+        Update-ImportProgress (
+            "IP LIST EXPORT IN PROGRESS`r`n`r`n" +
+            "Writing export file..."
+        )
+
         $exportData |
             ConvertTo-Json -Depth 5 |
             Set-Content -Path $dialog.FileName -Encoding UTF8 -ErrorAction Stop
 
         Write-Log "IP LISTS EXPORTED: $($dialog.FileName)"
+		Add-ActivityFeed -Category "EXPORT SUCCESS" -Message "IP lists exported successfully."
+
+        $auditOverlay.Visible = $false
 
         [System.Windows.Forms.MessageBox]::Show(
             "Lists successfully exported.`n`n$($dialog.FileName)",
@@ -1386,6 +1981,9 @@ function Export-IPLists {
     catch {
 
         Write-Log "EXPORT ERROR: $_"
+		Add-ActivityFeed -Category "EXPORT FAILED" -Message "IP list export failed: $_"
+
+        $auditOverlay.Visible = $false
 
         [System.Windows.Forms.MessageBox]::Show(
             "Export failed.`n$_",
@@ -1393,6 +1991,13 @@ function Export-IPLists {
             "OK",
             "Error"
         )
+    }
+    finally {
+
+        if ($overlayStarted) {
+            $auditOverlay.Visible = $false
+            $auditMessage.Text = "FIREWALL AUDIT IN PROGRESS`r`n`r`nPlease wait while AutoIPBan verifies firewall protection."
+        }
     }
 }
 
@@ -1406,125 +2011,319 @@ function Import-IPLists {
         return
     }
 
+    $stateChanged = $false
+    $overlayStarted = $false
+
     try {
 
         $data = Get-Content -Path $dialog.FileName -Raw -ErrorAction Stop |
             ConvertFrom-Json -ErrorAction Stop
 
         if ($data.Version -ne 1) {
-            throw "Unsupported or invalid backup version."
+            throw "Unsupported backup file version."
         }
 
-        if ($null -eq $data.Whitelisted -or
-            $null -eq $data.Banned) {
-            throw "Backup is missing required IP lists."
+        if ($null -eq $data.Whitelisted -or $null -eq $data.Banned) {
+            throw "Backup file is missing required IP lists."
         }
 
         $confirm = [System.Windows.Forms.MessageBox]::Show(
-            "Import IP lists from:`n$($dialog.FileName)`n`n" +
-            "Existing lists will be merged, not replaced.`n`nContinue?",
+            "Imported IP addresses will be merged with the existing lists. Continue?",
             "Confirm Import",
-            "YesNo",
-            "Question"
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question
         )
 
         if ($confirm -ne "Yes") {
             return
         }
 
-        $addedWhitelist = 0
-        $addedBans = 0
+        # SHOW IMPORT OVERLAY
 
-        # IMPORT WHITELIST FIRST
-        # Whitelisted IPs always take priority over bans.
+        Update-ImportProgress (
+            "IP LIST IMPORT IN PROGRESS`r`n`r`n" +
+            "Preparing imported IP lists. Please wait..."
+        )
+
+        $overlayStarted = $true
+
+        $addedWhitelist = 0
+        $addedBanned = 0
+        $skipped = 0
+        $cleanupFailures = 0
+
+        # BUILD WHITELIST LOOKUP
+
+        $whitelistLookup = @{}
+
+        foreach ($ip in @($State.Whitelisted)) {
+            $whitelistLookup[$ip] = $true
+        }
+
+        $validWhitelist = @()
+        $newWhitelist = @()
 
         foreach ($ip in @($data.Whitelisted)) {
 
-            $ip = [string]$ip
+            if (Test-PublicIPv4 $ip) {
 
-            if (-not (Test-PublicIPv4 $ip)) {
-                continue
+                $validWhitelist += $ip
+
+                if (-not $whitelistLookup.ContainsKey($ip)) {
+
+                    $newWhitelist += $ip
+                    $whitelistLookup[$ip] = $true
+                }
             }
+        }
 
-            if ($ip -notin $State.Whitelisted) {
-                $State.Whitelisted += $ip
-                $addedWhitelist++
-            }
+        # RETRIEVE FIREWALL RULES ONCE
 
-            # Remove any existing ban for this IP.
+        Update-ImportProgress (
+            "IP LIST IMPORT IN PROGRESS`r`n`r`n" +
+            "Checking existing firewall rules..."
+        )
 
-            $ruleName = "Auto-IPBan-4625-$ip"
+        try {
 
-            $rule = Get-NetFirewallRule `
-                -Name $ruleName `
-                -ErrorAction SilentlyContinue
+            $allFirewallRules = @(
+                Get-NetFirewallRule -ErrorAction Stop
+            )
 
-            if ($rule) {
-                Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop
-            }
+            $existingFirewallRules = @(
+                $allFirewallRules | Where-Object {
+                    $_.Name -like "AutoIPBan-4625-*"
+                }
+            )
+
+            Write-Log "AUTOBAN FIREWALL RULES FOUND FOR IMPORT: $($existingFirewallRules.Count)"
+
+        }
+        catch {
+
+            Write-Log "IMPORT FIREWALL INVENTORY ERROR: $_"
+
+            throw
+        }
+
+		$knownFirewallRules = @{}
+
+		foreach ($rule in $existingFirewallRules) {
+
+			if (-not $knownFirewallRules.ContainsKey($rule.Name)) {
+				$knownFirewallRules[$rule.Name] = @()
+			}
+
+			$knownFirewallRules[$rule.Name] += $rule
+		}
+
+        # APPLY NEW WHITELIST ENTRIES
+
+        foreach ($ip in $newWhitelist) {
+
+            $State.Whitelisted += $ip
+            $addedWhitelist++
+            $stateChanged = $true
+        }
+
+        # CLEAR BAN AND FAILURE STATE FOR ALL IMPORTED WHITELIST IPS
+
+        foreach ($ip in $validWhitelist) {
 
             if ($State.Banned.ContainsKey($ip)) {
                 $State.Banned.Remove($ip)
+                $stateChanged = $true
             }
 
             if ($State.Failures.ContainsKey($ip)) {
                 $State.Failures.Remove($ip)
+                $stateChanged = $true
             }
         }
 
-        Save-State
+        # SAVE WHITELIST BEFORE FIREWALL CLEANUP
 
-        # IMPORT BANNED IPS
-        # Add-IPBan validates addresses and protects whitelisted IPs.
+        if ($stateChanged) {
 
-        foreach ($ip in @($data.Banned)) {
+            Update-ImportProgress (
+                "IP LIST IMPORT IN PROGRESS`r`n`r`n" +
+                "Saving whitelist changes..."
+            )
 
-            $ip = [string]$ip
-
-            if (-not (Test-PublicIPv4 $ip)) {
-                continue
+            if (-not (Save-State)) {
+                throw "Unable to save imported whitelist changes."
             }
 
-            if (Test-TrustedIP $ip) {
-                continue
-            }
-
-			$alreadyBanned = $State.Banned.ContainsKey($ip)
-
-			if (Add-IPBan -IP $ip) {
-
-				if (-not $alreadyBanned) {
-					$addedBans++
-				}
-			}
+            $stateChanged = $false
         }
 
-        Save-State
-        Update-IPLists
+
+        # REMOVE WHITELISTED FIREWALL RULES
+
+        Update-ImportProgress (
+            "IP LIST IMPORT IN PROGRESS`r`n`r`n" +
+            "Removing firewall rules for whitelisted addresses..."
+        )
+
+        foreach ($ip in $validWhitelist) {
+
+            $ruleName = "Auto-IPBan-4625-$ip"
+
+            if ($knownFirewallRules.ContainsKey($ruleName)) {
+
+                try {
+                    Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop
+                    $knownFirewallRules.Remove($ruleName)
+                }
+                catch {
+
+                    $cleanupFailures++
+
+                    Write-Log "IMPORT FIREWALL CLEANUP ERROR FOR $ip : $_"
+                    Add-ActivityFeed -Category "IMPORT WARNING" -Message "Firewall cleanup failed for $ip : $_"
+                }
+            }
+        }
+
+        # IMPORT BANNED IP ADDRESSES
+
+        Update-ImportProgress (
+            "IP LIST IMPORT IN PROGRESS`r`n`r`n" +
+            "Importing banned IP addresses..."
+        )
+
+        foreach ($entry in @($data.Banned)) {
+
+            $ip = [string]$entry
+
+            if (
+                -not (Test-PublicIPv4 $ip) -or
+                (Test-TrustedIP $ip) -or
+                $whitelistLookup.ContainsKey($ip)
+            ) {
+                $skipped++
+                continue
+            }
+
+            $result = Add-IPBan `
+                -IP $ip `
+                -DeferSave `
+                -KnownFirewallRules $knownFirewallRules
+
+            if ($result) {
+                $addedBanned++
+                $stateChanged = $true
+            }
+            else {
+                $skipped++
+            }
+        }
+
+        # SAVE FINAL STATE
+
+        if ($stateChanged) {
+
+            Update-ImportProgress (
+                "IP LIST IMPORT IN PROGRESS`r`n`r`n" +
+                "Saving imported ban data..."
+            )
+
+            if (-not (Save-State)) {
+                throw "Unable to save imported ban data."
+            }
+        }
+
         Update-GUIStatistics
 
-        Write-Log "IP LISTS IMPORTED: WHITELIST=$addedWhitelist BANS=$addedBans"
+        if ($cleanupFailures -gt 0) {
+
+            Write-Log "IP LIST IMPORT COMPLETED WITH WARNINGS. WHITELISTED: $addedWhitelist | BANNED: $addedBanned | SKIPPED: $skipped | CLEANUP FAILURES: $cleanupFailures"
+
+            Add-ActivityFeed -Category "IMPORT WARNING" -Message "Import completed with firewall cleanup warnings. Whitelisted: $addedWhitelist | Banned: $addedBanned | Skipped: $skipped | Cleanup failures: $cleanupFailures"
+        }
+        else {
+
+            Write-Log "IP LIST IMPORT COMPLETED. WHITELISTED: $addedWhitelist | BANNED: $addedBanned | SKIPPED: $skipped"
+
+            Add-ActivityFeed -Category "IMPORT SUCCESS" -Message "IP lists imported successfully. Whitelisted: $addedWhitelist | Banned: $addedBanned | Skipped: $skipped"
+        }
+
+        $auditOverlay.Visible = $false
+
+        if ($cleanupFailures -gt 0) {
+
+            $message = (
+                "Import completed with warnings.`r`n`r`n" +
+                "Whitelisted: $addedWhitelist`r`n" +
+                "Banned: $addedBanned`r`n" +
+                "Skipped: $skipped`r`n" +
+                "Firewall cleanup failures: $cleanupFailures`r`n`r`n" +
+                "Some previously banned addresses may still have firewall rules."
+            )
+
+            $title = "Import Completed With Warnings"
+            $icon = [System.Windows.Forms.MessageBoxIcon]::Warning
+        }
+        else {
+
+            $message = (
+                "Import completed successfully.`r`n`r`n" +
+                "Whitelisted: $addedWhitelist`r`n" +
+                "Banned: $addedBanned`r`n" +
+                "Skipped: $skipped"
+            )
+
+            $title = "Import Complete"
+            $icon = [System.Windows.Forms.MessageBoxIcon]::Information
+        }
 
         [System.Windows.Forms.MessageBox]::Show(
-            "Import completed successfully!`n`n" +
-            "New whitelisted IPs: $addedWhitelist`n" +
-            "New banned IPs: $addedBans",
-            "AutoIPBan Import",
-            "OK",
-            "Information"
+            $message,
+            $title,
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            $icon
         )
 
     }
     catch {
 
-        Write-Log "IMPORT ERROR: $_"
+        $importError = $_.ToString()
+
+        Write-Log "IP LIST IMPORT ERROR: $importError"
+
+        Add-ActivityFeed -Category "IMPORT FAILED" -Message "IP list import failed: $importError"
+
+        if ($stateChanged) {
+
+            try {
+
+                if (-not (Save-State)) {
+                    Write-Log "CRITICAL: IMPORT RECOVERY SAVE FAILED. PARTIAL IMPORT CHANGES MAY NOT BE PERSISTED."
+                }
+
+            }
+            catch {
+                Write-Log "IMPORT RECOVERY SAVE ERROR: $_"
+            }
+        }
+
+        Update-GUIStatistics
+
+        $auditOverlay.Visible = $false
 
         [System.Windows.Forms.MessageBox]::Show(
-            "Import failed.`n`n$_",
-            "Import Error",
-            "OK",
-            "Error"
+            "The import did not complete successfully.`r`n`r`nSome changes may already have been applied.`r`n`r`nPlease review the whitelist, banned IPs, and firewall rules.`r`n`r`n$importError",
+            "Import Failed - Partial Changes Possible",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning
         )
+    }
+    finally {
+
+        if ($overlayStarted) {
+            $auditOverlay.Visible = $false
+            $auditMessage.Text = "FIREWALL AUDIT IN PROGRESS`r`n`r`nPlease wait while AutoIPBan verifies firewall protection."
+        }
     }
 }
 
@@ -1561,10 +2360,23 @@ function Add-ManualBan {
         )
         return
     }
+	
+	# CHECK IF ALREADY BANNED
+
+	if ($State.Banned.ContainsKey($IP)) {
+		[System.Windows.Forms.MessageBox]::Show(
+			"$IP is already banned.",
+			"Already Banned",
+			"OK",
+			"Information"
+		)
+		return
+	}
 
     if (Add-IPBan -IP $IP) {
 
         Write-Log "MANUAL BAN: $IP"
+		Add-ActivityFeed -Category "MANUAL BAN" -Message "IP address manually banned." -IP $IP
 
         Add-BanNotification -IP $IP
 
@@ -1749,6 +2561,7 @@ $banSelectedButton.Add_Click({
     if (Add-IPBan -IP $IP) {
 
         Write-Log "MANUAL BAN FROM LIVE ACTIVITY: $IP"
+		Add-ActivityFeed -Category "MANUAL BAN" -Message "IP address manually banned from live activity." -IP $IP
 
         Add-BanNotification -IP $IP
 
@@ -1820,7 +2633,6 @@ function Update-GUIStatistics {
 
     Update-IPLists
 }
-
 
 # ============================================================
 # LIVE BAN SETTINGS WINDOW
@@ -1905,23 +2717,61 @@ function Open-BanSettings {
 
     $saveButton.Add_Click({
 
+        # PRESERVE CURRENT SETTINGS
+
+        $oldThreshold = $script:Threshold
+        $oldWindowMinutes = $script:WindowMinutes
+        $oldFirewallAuditMinutes = $script:FirewallAuditMinutes
+        $oldInitialAuditDelay = $script:InitialAuditDelay
+        $oldSettings = $State.Settings
+
+        # APPLY NEW SETTINGS
+
         $script:Threshold = [int]$thresholdInput.Value
         $script:WindowMinutes = [int]$windowInput.Value
+        $script:FirewallAuditMinutes = [int]$auditFrequencyInput.Value
+        $script:InitialAuditDelay = [int]$initialDelayInput.Value
 
-		$script:FirewallAuditMinutes = [int]$auditFrequencyInput.Value
-		$script:InitialAuditDelay = [int]$initialDelayInput.Value
+        $State.Settings = @{
+            Threshold = $script:Threshold
+            WindowMinutes = $script:WindowMinutes
+            FirewallAuditMinutes = $script:FirewallAuditMinutes
+            InitialAuditDelay = $script:InitialAuditDelay
+        }
 
-		$State.Settings = @{
-			Threshold = $script:Threshold
-			WindowMinutes = $script:WindowMinutes
-			FirewallAuditMinutes = $script:FirewallAuditMinutes
-			InitialAuditDelay = $script:InitialAuditDelay
-		}
+        # SAVE SETTINGS
 
-        Save-State
+        if (-not (Save-State)) {
+
+            # RESTORE PREVIOUS SETTINGS
+
+            $script:Threshold = $oldThreshold
+            $script:WindowMinutes = $oldWindowMinutes
+            $script:FirewallAuditMinutes = $oldFirewallAuditMinutes
+            $script:InitialAuditDelay = $oldInitialAuditDelay
+            $State.Settings = $oldSettings
+
+            [System.Windows.Forms.MessageBox]::Show(
+                "Settings could not be saved. Your previous settings have been restored.",
+                "Settings Save Failed",
+                "OK",
+                "Error"
+            )
+
+            return
+        }
+
+        # APPLY NEW FIREWALL AUDIT SCHEDULE
+
+        $script:NextFirewallAudit = (
+            Get-Date
+        ).AddMinutes($script:FirewallAuditMinutes)
+
+        Update-FirewallAuditDisplay
+
         Update-GUIStatistics
 
-        Write-Log "SETTINGS UPDATED: THRESHOLD=$Threshold WINDOW=$WindowMinutes MINUTES"
+        Write-Log "SETTINGS UPDATED: THRESHOLD=$Threshold WINDOW=$WindowMinutes MINUTES FIREWALL AUDIT=$FirewallAuditMinutes MINUTES"
 
         $settingsForm.Close()
     })
@@ -2023,7 +2873,7 @@ function Set-GUILayout {
 
 	$logLabel.Width = [Math]::Max(
 		200,
-		($banSelectedButton.Left - 285)
+		($runtimeLabel.Left - $logLabel.Left - 10)
 	)
 	
 	# IMPORT / EXPORT BUTTONS - RIGHT ANCHORED
@@ -2090,6 +2940,9 @@ function Process-Event {
     }
 
     $isTrusted = Test-TrustedIP $ip
+    $eventTime = $Event.TimeCreated
+    $displayTime = $eventTime.ToString("yyyy-MM-dd HH:mm:ss")
+    $recordID = [string]$Event.RecordId
 
     # SUCCESSFUL LOGIN
 
@@ -2098,7 +2951,8 @@ function Process-Event {
         $script:TotalSuccesses++
 
         Add-LoginFeed `
-            -Time $Event.TimeCreated.ToString("HH:mm:ss") `
+            -RecordID $recordID `
+            -Time $displayTime `
             -EventID 4624 `
             -IP $ip `
             -Username $username `
@@ -2109,8 +2963,6 @@ function Process-Event {
             $State.Failures.Remove($ip)
 
             Write-Log "SUCCESSFUL LOGIN - COUNTER RESET: IP=$ip USER=$username TYPE=$type"
-
-            Save-State
         }
 
         return
@@ -2122,26 +2974,28 @@ function Process-Event {
         return
     }
 
-# SHOW WHITELISTED FAILED LOGINS BUT NEVER BAN THEM
+    # WHITELISTED FAILED LOGIN
 
-if ($isTrusted) {
+    if ($isTrusted) {
 
-    Add-LoginFeed `
-        -Time $Event.TimeCreated.ToString("HH:mm:ss") `
-        -EventID 4625 `
-        -IP $ip `
-        -Username $username `
-        -LogonType $type `
-        -Failures "WHITELISTED"
+        Add-LoginFeed `
+            -RecordID $recordID `
+            -Time $displayTime `
+            -EventID 4625 `
+            -IP $ip `
+            -Username $username `
+            -LogonType $type `
+            -Failures "WHITELISTED"
 
-    return
-}
+        return
+    }
 
     if ($State.Banned.ContainsKey($ip)) {
         return
     }
 
-    $eventTime = $Event.TimeCreated
+    # TRACK FAILURE WINDOW
+
     $cutoff = $eventTime.AddMinutes(-$WindowMinutes)
 
     if (-not $State.Failures.ContainsKey($ip)) {
@@ -2165,7 +3019,8 @@ if ($isTrusted) {
     $failureDisplay = "$count/$Threshold"
 
     $row = Add-LoginFeed `
-        -Time $eventTime.ToString("HH:mm:ss") `
+        -RecordID $recordID `
+        -Time $displayTime `
         -EventID 4625 `
         -IP $ip `
         -Username $username `
@@ -2178,7 +3033,7 @@ if ($isTrusted) {
 
     if ($count -ge $Threshold) {
 
-        if (Add-IPBan -IP $ip) {
+        if (Add-IPBan -IP $ip -DeferSave) {
 
             Write-Log "BAN TRIGGERED BY EVENT 4625: $ip"
 
@@ -2195,8 +3050,6 @@ if ($isTrusted) {
             }
         }
     }
-
-    Save-State
 }
 
 # ============================================================
@@ -2231,6 +3084,44 @@ $runtimeLabel.Font = New-Object System.Drawing.Font(
 )
 
 $form.Controls.Add($runtimeLabel)
+
+# FIREWALL AUDIT OVERLAY
+
+$auditOverlay = New-Object System.Windows.Forms.Panel
+$auditOverlay.Dock = "Fill"
+$auditOverlay.BackColor = [System.Drawing.Color]::Black
+$auditOverlay.Visible = $false
+
+$auditMessage = New-Object System.Windows.Forms.Label
+$auditMessage.Dock = "Fill"
+$auditMessage.TextAlign = "MiddleCenter"
+$auditMessage.ForeColor = [System.Drawing.Color]::White
+$auditMessage.BackColor = [System.Drawing.Color]::Black
+$auditMessage.Font = New-Object System.Drawing.Font(
+    "Segoe UI",24,[System.Drawing.FontStyle]::Bold
+)
+
+$auditMessage.Text = "FIREWALL AUDIT IN PROGRESS`r`n`r`nPlease wait while AutoIPBan verifies firewall protection."
+
+$auditOverlay.Controls.Add($auditMessage)
+
+$form.Controls.Add($auditOverlay)
+
+$auditOverlay.BringToFront()
+
+# IMPORT PROGRESS DISPLAY
+
+function Update-ImportProgress {
+    param([string]$Message)
+
+    $auditMessage.Text = $Message
+
+    $auditOverlay.Visible = $true
+    $auditOverlay.BringToFront()
+
+    $auditOverlay.Refresh()
+    $form.Refresh()
+}
 
 # RUNTIME UPDATE TIMER
 
@@ -2284,7 +3175,6 @@ $toggleButton.Add_Click({
 # ============================================================
 
 try {
-
     Initialize-State
 
 	# SCHEDULE FIRST FIREWALL AUDIT
@@ -2301,98 +3191,398 @@ try {
 
     Write-Log "AUTOBAN GUI SERVICE STARTED."
 
-    Update-IPLists
     Update-GUIStatistics
     Set-GUILayout
 
-    # WINDOWS FORMS TIMER
+	# INITIAL SECURITY EVENT CATCH-UP
 
-    $script:MonitorTimer = New-Object System.Windows.Forms.Timer
+	$script:InitialCatchUpPending = $true
+
+	# WINDOWS FORMS TIMER
+
+	$script:MonitorTimer = New-Object System.Windows.Forms.Timer
     $script:MonitorTimer.Interval = $PollSeconds * 1000
 
     $script:MonitorTimer.Add_Tick({
 
 		try {
 
-	# UPDATE FIREWALL AUDIT COUNTDOWN
+			# UPDATE FIREWALL AUDIT COUNTDOWN
 
-	Update-FirewallAuditDisplay
+			Update-FirewallAuditDisplay
 
-	# PERIODIC FIREWALL AUDIT
+			# PERIODIC FIREWALL AUDIT
 
-	if ((Get-Date) -ge $script:NextFirewallAudit) {
+			if ((Get-Date) -ge $script:NextFirewallAudit) {
 
-			$script:NextFirewallAudit = (
-				Get-Date
-			).AddMinutes($FirewallAuditMinutes)
+				# PREVENT TIMER RE-ENTRY DURING AUDIT
 
-			Audit-FirewallBans
-		}
+				$script:MonitorTimer.Stop()
 
-        # PAUSE LOGIN EVENT MONITORING ONLY
+				try {
 
-        if (-not $script:Monitoring) {
-            return
-        }
+					# DISPLAY AUDIT OVERLAY
+
+					$auditOverlay.Visible = $true
+					$auditOverlay.BringToFront()
+
+					$auditOverlay.Refresh()
+					$form.Refresh()
+
+					Write-Log "FIREWALL AUDIT DISPLAY STARTED."
+
+					# RUN FIREWALL AUDIT
+
+					Audit-FirewallBans
+
+				}
+				finally {
+
+					# HIDE AUDIT OVERLAY
+
+					$auditOverlay.Visible = $false
+
+					# SCHEDULE NEXT AUDIT AFTER COMPLETION
+
+					$script:NextFirewallAudit = (
+						Get-Date
+					).AddMinutes($FirewallAuditMinutes)
+
+					Update-FirewallAuditDisplay
+
+					# RESUME MONITOR TIMER
+
+					$script:MonitorTimer.Start()
+				}
+			}
+
+			# PAUSE LOGIN EVENT MONITORING ONLY
+
+			if (-not $script:Monitoring) {
+				return
+			}
+
+			$stateChanged = $false
+			$guiChanged = $false
+
+			# CHECK CURRENT SECURITY LOG POSITION
+
+			$lastId = [long]$State.LastRecordId
+
+			try {
+
+				$currentLatestRecordId = Get-LatestSecurityRecordId
+				
+				if (
+					$script:InitialCatchUpPending -and
+					$currentLatestRecordId -gt $lastId
+				) {
+
+					$auditMessage.Text = (
+						"AUTOBAN INITIALIZING`r`n`r`n" +
+						"Please wait while AutoIPBan catches up on Windows Security events.`r`n`r`n" +
+						"This may take several minutes depending on the number of events."
+					)
+
+					$auditOverlay.Visible = $true
+					$auditOverlay.BringToFront()
+
+					$auditOverlay.Refresh()
+					$form.Refresh()
+
+					Write-Log "INITIAL SECURITY EVENT CATCH-UP STARTED."
+				}
+
+				$script:LastSecurityLogReadError = $null
+			}
+			catch {
+
+				$message = $_.Exception.Message
+
+				if ($script:LastSecurityLogReadError -ne $message) {
+
+					Write-Log "SECURITY LOG READ ERROR: $message"
+
+					$script:LastSecurityLogReadError = $message
+				}
+
+				return
+			}
 
 
-            $lastId = [long]$State.LastRecordId
+            # CHECK FOR SECURITY LOG CLEAR EVENT
 
-            $xpath = "*[System[(EventID=4625 or EventID=4624) and (EventRecordID > $lastId)]]"
+            $latestClearTime = $null
+            $clearEventRecordId = $null
 
-            $events = @(
-                Get-WinEvent `
-                    -LogName Security `
-                    -FilterXPath $xpath `
-                    -MaxEvents $BatchSize `
-                    -ErrorAction SilentlyContinue |
-                Sort-Object RecordId
-            )
+            if (
+                ((Get-Date) - $script:LastSecurityLogClearCheck).TotalSeconds `
+                    -ge $script:SecurityLogClearCheckIntervalSeconds
+            ) {
 
-            foreach ($event in $events) {
+                $script:LastSecurityLogClearCheck = Get-Date
 
-                Process-Event -Event $event
+                $latestClearTime = Get-LatestSecurityLogClearTime
 
-                $State.LastRecordId = [long]$event.RecordId
-
-                Save-State
+                $clearEventRecordId = $script:LatestSecurityLogClearRecordId
             }
 
-            # PRUNE EXPIRED FAILURE TIMESTAMPS
+            $logWasCleared = $false
+            $clearEventDetected = $false
 
-            $now = Get-Date
+			$recordIdResetDetected = $false
 
-            foreach ($ip in @($State.Failures.Keys)) {
+			# DETECT SECURITY LOG RECORD ID RESET
 
-                $cutoff = $now.AddMinutes(-$WindowMinutes)
+			if (
+				$currentLatestRecordId -lt $lastId -or
+				(
+					$null -ne $script:LastObservedSecurityRecordId -and
+					$currentLatestRecordId -lt $script:LastObservedSecurityRecordId
+				)
+			) {
 
-                $State.Failures[$ip] = @(
-                    $State.Failures[$ip] |
-                    Where-Object { $_ -gt $cutoff }
-                )
+				$recordIdResetDetected = $true
+				$logWasCleared = $true
+			}
 
-                if ($State.Failures[$ip].Count -eq 0) {
-                    $State.Failures.Remove($ip)
+			# ESTABLISH CURRENT RECORD ID BASELINE
+
+			$script:LastObservedSecurityRecordId = [long]$currentLatestRecordId
+
+            if ($null -ne $latestClearTime) {
+
+                if ($null -eq $State.LastLogClearTime -or
+                    $latestClearTime -gt [datetime]$State.LastLogClearTime) {
+
+                    $logWasCleared = $true
+                    $clearEventDetected = $true
                 }
             }
 
-            # RETAIN LAST 30 DAYS OF HISTORY
+            # RECOVER FROM SECURITY LOG CLEAR
 
-            $historyCutoff = (Get-Date).AddDays(-$HistoryDays)
+            if ($logWasCleared) {
 
-            $State.BanHistory = @(
-                $State.BanHistory |
-                Where-Object { $_.Date -ge $historyCutoff }
-            )
+                Write-Log "SECURITY LOG CLEAR OR RECORD ID RESET DETECTED. PREVIOUS RECORD ID=$lastId CURRENT RECORD ID=$currentLatestRecordId"
 
-            Save-State
-            Update-GUIStatistics
+                # ESTABLISH THE RECOVERY CHECKPOINT
 
-        }
-        catch {
-            Write-Log "MONITOR ERROR: $_"
-        }
-    })
+                if ($clearEventDetected -and $null -ne $clearEventRecordId) {
+
+                    $State.LastRecordId = [long]$clearEventRecordId
+
+                    Write-Log "SECURITY LOG CLEAR EVENT CHECKPOINT ESTABLISHED: RECORD ID=$clearEventRecordId"
+                }
+                elseif ($recordIdResetDetected) {
+
+                    $State.LastRecordId = [long]0
+
+                    Write-Log "SECURITY LOG RESET CHECKPOINT ESTABLISHED: RECORD ID=0"
+                }
+
+				Write-Log "SECURITY LOG RECOVERY CHECKPOINT ESTABLISHED: RECORD ID=$($State.LastRecordId)"
+
+				if ($null -ne $latestClearTime) {
+					$State.LastLogClearTime = $latestClearTime
+				}
+
+				if (-not (Save-State)) {
+
+					$script:StateSaveFailed = $true
+					$script:Monitoring = $false
+
+					$script:MonitorTimer.Stop()
+
+					$toggleButton.Text = "RESTART REQUIRED"
+					$toggleButton.Enabled = $false
+
+					$status.Text = "STATE SAVE FAILED - RESTART REQUIRED"
+					$status.ForeColor = [System.Drawing.Color]::Red
+
+					Write-Log "CRITICAL: SECURITY LOG RECOVERY CHECKPOINT SAVE FAILED. MONITORING STOPPED."
+
+					[System.Windows.Forms.MessageBox]::Show(
+						"AutoIPBan could not save its Security log recovery checkpoint.`r`n`r`nMonitoring has been stopped to prevent events from being skipped.`r`n`r`nPlease close and restart AutoIPBan.",
+						"Critical State Save Failure",
+						"OK",
+						"Error"
+					)
+
+					return
+				}
+
+				$lastId = [long]$State.LastRecordId
+            }
+            elseif ($null -ne $latestClearTime -and
+                $null -eq $State.LastLogClearTime) {
+
+                $State.LastLogClearTime = $latestClearTime
+                $stateChanged = $true
+            }
+
+			# GET NEW SECURITY EVENTS OLDEST FIRST
+
+			$xpath = "*[System[(EventID=4625 or EventID=4624) and (EventRecordID > $lastId)]]"
+
+			$events = @()
+
+			try {
+
+				$events = @(
+					Get-WinEvent `
+						-LogName Security `
+						-FilterXPath $xpath `
+						-Oldest `
+						-MaxEvents $BatchSize `
+						-ErrorAction Stop
+				)
+			}
+			catch {
+
+				# NO MATCHING EVENTS IS NORMAL.
+				# OTHER ERRORS MUST BE REPORTED.
+
+				if ($_.FullyQualifiedErrorId -notlike "NoMatchingEventsFound*") {
+					throw
+				}
+
+				$events = @()
+			}
+
+			# PROCESS EVENTS IN RECORD ID ORDER
+
+			$processedCount = 0
+
+			foreach ($event in $events) {
+
+				$processedCount++
+
+				if (
+					$script:InitialCatchUpPending -and
+					($processedCount -eq 1 -or ($processedCount % 25) -eq 0)
+				) {
+
+					$auditMessage.Text = (
+						"AUTOBAN INITIALIZING`r`n`r`n" +
+						"Catching up on Windows Security events...`r`n`r`n" +
+						"Processed $processedCount of $($events.Count) events in this batch.`r`n`r`n" +
+						"Please wait..."
+					)
+
+					$auditOverlay.Refresh()
+					$form.Refresh()
+				}
+
+				Process-Event -Event $event
+
+				# CHECKPOINT EACH EVENT.
+				# THIS PREVENTS A RESTART FROM REPROCESSING
+				# ALREADY-COMPLETED EVENTS.
+
+				$State.LastRecordId = [long]$event.RecordId
+
+				if (-not (Save-State)) {
+
+					$script:StateSaveFailed = $true
+					$script:Monitoring = $false
+
+					$script:MonitorTimer.Stop()
+
+					$toggleButton.Text = "RESTART REQUIRED"
+					$toggleButton.Enabled = $false
+
+					$status.Text = "STATE SAVE FAILED - RESTART REQUIRED"
+					$status.ForeColor = [System.Drawing.Color]::Red
+
+					Write-Log "CRITICAL: EVENT CHECKPOINT SAVE FAILED. MONITORING STOPPED. RESTART APPLICATION TO RECOVER."
+
+					[System.Windows.Forms.MessageBox]::Show(
+						"AutoIPBan could not save its event checkpoint.`r`n`r`nMonitoring has been stopped to prevent events from being skipped.`r`n`r`nPlease close and restart AutoIPBan.",
+						"Critical State Save Failure",
+						"OK",
+						"Error"
+					)
+
+					return
+				}
+
+				$stateChanged = $false
+				$guiChanged = $true
+			}
+			
+			# COMPLETE INITIAL SECURITY EVENT CATCH-UP
+
+			if ($script:InitialCatchUpPending -and $events.Count -eq 0) {
+
+				$script:InitialCatchUpPending = $false
+
+				$auditOverlay.Visible = $false
+
+				Write-Log "INITIAL SECURITY EVENT CATCH-UP COMPLETED."
+			}
+
+			# PRUNE EXPIRED FAILURE TIMESTAMPS
+
+			$now = Get-Date
+			$cutoff = $now.AddMinutes(-$WindowMinutes)
+
+			foreach ($ip in @($State.Failures.Keys)) {
+
+				$oldCount = @($State.Failures[$ip]).Count
+
+				$State.Failures[$ip] = @(
+					$State.Failures[$ip] |
+					Where-Object { $_ -gt $cutoff }
+				)
+
+				if ($State.Failures[$ip].Count -ne $oldCount) {
+					$stateChanged = $true
+				}
+
+				if ($State.Failures[$ip].Count -eq 0) {
+
+					$State.Failures.Remove($ip)
+					$stateChanged = $true
+				}
+			}
+
+			# RETAIN LAST 30 DAYS OF BAN HISTORY
+
+			$historyCutoff = (Get-Date).AddDays(-$HistoryDays)
+
+			$oldHistoryCount = @($State.BanHistory).Count
+
+			$State.BanHistory = @(
+				$State.BanHistory |
+				Where-Object { $_.Date -ge $historyCutoff }
+			)
+
+			if ($State.BanHistory.Count -ne $oldHistoryCount) {
+				$stateChanged = $true
+			}
+
+			# SAVE ONLY IF PRUNING OR MIGRATION CHANGED STATE
+
+			if ($stateChanged) {
+
+				if (-not (Save-State)) {
+					Write-Log "WARNING: STATE SAVE FAILED AFTER FAILURE/HISTORY PRUNING. CHANGES WILL BE RETRIED ON NEXT APPLICATION SAVE."
+				}
+			}
+
+			# REFRESH GUI ONLY WHEN EVENTS WERE PROCESSED
+
+			if ($guiChanged) {
+				Update-GUIStatistics
+			}
+
+		}
+		catch {
+
+			Write-Log "MONITOR ERROR: $_"
+		}
+	})
 
     $script:Monitoring = $true
 
@@ -2409,7 +3599,12 @@ try {
 		$script:MonitorTimer.Stop()
 		$script:RuntimeTimer.Stop()
 
-		Save-State
+		if (-not $script:StateSaveFailed) {
+			Save-State
+		}
+		else {
+			Write-Log "FINAL STATE SAVE SKIPPED: PREVIOUS CHECKPOINT SAVE FAILED. PRESERVING LAST KNOWN GOOD STATE."
+		}
 
 		Write-Log "AUTOBAN GUI SERVICE STOPPED."
 	})
@@ -2425,9 +3620,16 @@ try {
 		try {
 			$script:InstanceMutex.ReleaseMutex()
 		}
-		catch {}
+		catch {
+			Write-Log "INSTANCE MUTEX RELEASE ERROR: $_"
+		}
 
-		$script:InstanceMutex.Dispose()
+		try {
+			$script:InstanceMutex.Dispose()
+		}
+		catch {
+			Write-Log "INSTANCE MUTEX DISPOSE ERROR: $_"
+		}
 
 		$script:InstanceMutex = $null
 	}
@@ -2447,12 +3649,24 @@ catch {
 		try {
 			$script:InstanceMutex.ReleaseMutex()
 		}
-		catch {}
+		catch {
+			Write-Log "INSTANCE MUTEX RELEASE ERROR: $_"
+		}
 
-		$script:InstanceMutex.Dispose()
+		try {
+			$script:InstanceMutex.Dispose()
+		}
+		catch {
+			Write-Log "INSTANCE MUTEX DISPOSE ERROR: $_"
+		}
 
 		$script:InstanceMutex = $null
 	}
 
-    Read-Host "Press ENTER to close"
+        [System.Windows.Forms.MessageBox]::Show(
+        "AutoIPBan encountered a fatal startup error:`r`n`r`n$_",
+        "AutoIPBan - Fatal Error",
+        "OK",
+        "Error"
+    )
 }
