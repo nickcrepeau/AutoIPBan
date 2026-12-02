@@ -1032,10 +1032,11 @@ function Update-FirewallAuditDisplay {
         $remaining = [TimeSpan]::Zero
     }
 
-    $minutes = [int][Math]::Floor($remaining.TotalMinutes)
-    $seconds = $remaining.Seconds
+	$hours = [int][Math]::Floor($remaining.TotalHours)
+	$minutes = $remaining.Minutes
+	$seconds = $remaining.Seconds
 
-    $countdown = "{0:D2}:{1:D2}" -f $minutes, $seconds
+	$countdown = "{0:D2}:{1:D2}:{2:D2}" -f $hours, $minutes, $seconds
 
     if ($script:FirewallAuditResult -eq "PENDING") {
 
@@ -1124,7 +1125,7 @@ $status = New-GUILabel "PROTECTION ACTIVE" 550 25 220 30 13
 $status.ForeColor = [System.Drawing.Color]::LimeGreen
 $form.Controls.Add($status)
 
-$auditStatus = New-GUILabel "FIREWALL AUDIT: PENDING" 780 25 300 30 13
+$auditStatus = New-GUILabel "FIREWALL AUDIT: PENDING" 770 25 335 30 13
 $auditStatus.ForeColor = [System.Drawing.Color]::Orange
 $form.Controls.Add($auditStatus)
 
@@ -1148,9 +1149,32 @@ $settingsButton.Add_Click({
 
 function Get-WindowDisplay {
 
-    if ($WindowMinutes -ge 60 -and $WindowMinutes % 60 -eq 0) {
+    $days = [int][Math]::Floor($WindowMinutes / 1440)
+    $hours = [int][Math]::Floor(($WindowMinutes % 1440) / 60)
+    $minutes = $WindowMinutes % 60
 
-        $hours = [int]($WindowMinutes / 60)
+    # DAYS
+
+    if ($days -gt 0) {
+
+        if ($hours -gt 0) {
+            return "${days}D ${hours}H"
+        }
+
+        if ($days -eq 1) {
+            return "1 DAY"
+        }
+
+        return "$days DAYS"
+    }
+
+    # HOURS
+
+    if ($hours -gt 0) {
+
+        if ($minutes -gt 0) {
+            return "${hours}H ${minutes}M"
+        }
 
         if ($hours -eq 1) {
             return "1 HOUR"
@@ -1159,11 +1183,31 @@ function Get-WindowDisplay {
         return "$hours HOURS"
     }
 
-    if ($WindowMinutes -eq 1) {
+    # MINUTES
+
+    if ($minutes -eq 1) {
         return "1 MINUTE"
     }
 
-    return "$WindowMinutes MINUTES"
+    return "$minutes MINUTES"
+	
+    # WEEKS
+
+    $weeks = [int][Math]::Floor($WindowMinutes / 10080)
+    $remainingDays = [int][Math]::Floor(($WindowMinutes % 10080) / 1440)
+
+    if ($weeks -gt 0) {
+
+        if ($remainingDays -gt 0) {
+            return "${weeks}W ${remainingDays}D"
+        }
+
+        if ($weeks -eq 1) {
+            return "1 WEEK"
+        }
+
+        return "$weeks WEEKS"
+    }
 }
 
 # STATISTICS
