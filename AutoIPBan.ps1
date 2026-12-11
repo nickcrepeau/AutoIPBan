@@ -741,20 +741,14 @@ function Add-IPBan {
 		try {
 
 			$existingRules = @(
-				Get-NetFirewallRule `
-					-Name $ruleName `
-					-ErrorAction Stop
+				Get-NetFirewallRule -ErrorAction Stop |
+					Where-Object { $_.Name -eq $ruleName }
 			)
 		}
 		catch {
 
-			if ($_.FullyQualifiedErrorId -like "NoMatchingRulesFound*") {
-				$existingRules = @()
-			}
-			else {
-				Write-Log "FIREWALL QUERY ERROR: $IP - $_"
-				return $false
-			}
+			Write-Log "FIREWALL QUERY ERROR: $IP - $_"
+			return $false
 		}
 	}
 
@@ -1683,6 +1677,8 @@ function Update-IPLists {
 
     $whiteList.Items.Clear()
     $banList.Items.Clear()
+	
+	$banLabel.Text = "ACTIVE BANS: $($State.Banned.Count)"
 
     # PROTECTED IPS FIRST
 
