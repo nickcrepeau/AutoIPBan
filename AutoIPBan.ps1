@@ -129,6 +129,128 @@ function Write-Log {
     }
 }
 
+
+# ============================================================
+# HARD PROCESS MEMORY LIMIT
+# ============================================================
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AutoIPBanMemoryLimit
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EXTENDED_LIMIT_INFORMATION
+    {
+        public BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    private static IntPtr jobHandle = IntPtr.Zero;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(
+        IntPtr attributes, string name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(
+        IntPtr job, int infoClass,
+        ref EXTENDED_LIMIT_INFORMATION info, uint length);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(
+        IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static string Apply(ulong bytes)
+    {
+        if (IntPtr.Size != 8)
+            return "64-bit PowerShell is required.";
+
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+
+        if (job == IntPtr.Zero)
+            return "CreateJobObject failed: " +
+                Marshal.GetLastWin32Error();
+
+        EXTENDED_LIMIT_INFORMATION info =
+            new EXTENDED_LIMIT_INFORMATION();
+
+        // JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        info.BasicLimitInformation.LimitFlags = 0x100;
+        info.ProcessMemoryLimit = new UIntPtr(bytes);
+
+        if (!SetInformationJobObject(
+            job, 9, ref info,
+            (uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT_INFORMATION))))
+        {
+            int error = Marshal.GetLastWin32Error();
+            CloseHandle(job);
+            return "SetInformationJobObject failed: " + error;
+        }
+
+        if (!AssignProcessToJobObject(job, GetCurrentProcess()))
+        {
+            int error = Marshal.GetLastWin32Error();
+            CloseHandle(job);
+            return "AssignProcessToJobObject failed: " + error;
+        }
+
+        // Keep the job handle open for the life of AutoIPBan.
+        jobHandle = job;
+
+        return null;
+    }
+}
+'@
+
+$memoryLimitError = [AutoIPBanMemoryLimit]::Apply(
+    [UInt64]8589934592
+)
+
+if ($null -eq $memoryLimitError) {
+    Write-Log "HARD MEMORY LIMIT ACTIVE: 8 GB PER PROCESS."
+}
+else {
+    Write-Log "WARNING: 8 GB HARD MEMORY LIMIT NOT ACTIVE: $memoryLimitError"
+}
+
+
 # IP VALIDATION
 
 function Test-PublicIPv4 {
@@ -243,11 +365,31 @@ function Save-State {
                 -Force `
                 -ErrorAction Stop
 
-        # VERIFY TEMPORARY XML
+				# VERIFY TEMPORARY XML WITHOUT LOADING A SECOND STATE COPY
 
-        $null = Import-Clixml `
-            -Path $temp `
-            -ErrorAction Stop
+				$reader = $null
+
+				try {
+
+					$xmlSettings = New-Object System.Xml.XmlReaderSettings
+					$xmlSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+					$xmlSettings.XmlResolver = $null
+
+					$reader = [System.Xml.XmlReader]::Create(
+						$temp,
+						$xmlSettings
+					)
+
+					while ($reader.Read()) {
+						# STREAM THROUGH XML TO VERIFY WELL-FORMEDNESS
+					}
+				}
+				finally {
+
+					if ($null -ne $reader) {
+						$reader.Dispose()
+					}
+				}
 
         # REPLACE EXISTING STATE WITH BACKUP
 
@@ -333,9 +475,11 @@ function Save-State {
 
 # SECURITY LOG CLEAR DETECTION
 
+
 function Get-LatestSecurityLogClearTime {
 
     $script:LatestSecurityLogClearRecordId = $null
+    $clearEvent = $null
 
     try {
 
@@ -373,9 +517,17 @@ function Get-LatestSecurityLogClearTime {
 
         return $null
     }
+    finally {
+
+        if ($null -ne $clearEvent) {
+            $clearEvent.Dispose()
+        }
+    }
 }
 
 function Get-LatestSecurityRecordId {
+
+    $latest = $null
 
     try {
 
@@ -397,6 +549,12 @@ function Get-LatestSecurityRecordId {
         }
 
         throw
+    }
+    finally {
+
+        if ($null -ne $latest) {
+            $latest.Dispose()
+        }
     }
 }
 
@@ -577,25 +735,28 @@ function Add-IPBan {
             $existingRules = @()
         }
     }
-    else {
+  
+	else {
 
-        try {
+		try {
 
-            $allFirewallRules = @(
-                Get-NetFirewallRule -ErrorAction Stop
-            )
+			$existingRules = @(
+				Get-NetFirewallRule `
+					-Name $ruleName `
+					-ErrorAction Stop
+			)
+		}
+		catch {
 
-            $existingRules = @(
-                $allFirewallRules | Where-Object {
-                    $_.Name -eq $ruleName
-                }
-            )
-        }
-        catch {
-            Write-Log "FIREWALL QUERY ERROR: $IP - $_"
-            return $false
-        }
-    }
+			if ($_.FullyQualifiedErrorId -like "NoMatchingRulesFound*") {
+				$existingRules = @()
+			}
+			else {
+				Write-Log "FIREWALL QUERY ERROR: $IP - $_"
+				return $false
+			}
+		}
+	}
 
     # VALIDATE EXISTING RULE
 
@@ -797,36 +958,38 @@ function Audit-FirewallBans {
 		}
 	}
 	
-    # RETRIEVE MANAGED FIREWALL GROUP
+	# RETRIEVE MANAGED FIREWALL GROUP
 
-    $managedRules = @()
-    $groupInventoryFailed = $false
+	$managedRules = @()
+	$groupInventoryFailed = $false
 
-    try {
+	try {
 
-        $allFirewallRules = @(
-            Get-NetFirewallRule -ErrorAction Stop
-        )
+		$managedRules = @(
+			Get-NetFirewallRule `
+				-Group $FirewallGroup `
+				-ErrorAction Stop
+		)
 
-        $managedRules = @(
-            $allFirewallRules | Where-Object {
-                $_.Group -eq $FirewallGroup
-            }
-        )
+		Write-Log "MANAGED FIREWALL RULES RETRIEVED: $($managedRules.Count)"
 
-        Write-Log "MANAGED FIREWALL RULES RETRIEVED: $($managedRules.Count)"
+	}
+	catch {
 
-        if ($managedRules.Count -eq 0) {
-            Write-Log "NO MANAGED FIREWALL RULES FOUND."
-        }
-    }
-    catch {
+		if ($_.FullyQualifiedErrorId -like "NoMatchingRulesFound*") {
 
-        $auditFailed = $true
-        $groupInventoryFailed = $true
+			$managedRules = @()
+			Write-Log "NO MANAGED FIREWALL RULES FOUND."
 
-        Write-Log "FIREWALL GROUP AUDIT ERROR: $_"
-    }
+		}
+		else {
+
+			$auditFailed = $true
+			$groupInventoryFailed = $true
+
+			Write-Log "FIREWALL GROUP AUDIT ERROR: $_"
+		}
+	}
 
     # AUDIT EACH BANNED IP
 
@@ -1338,6 +1501,13 @@ $grid.DefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(55,
 $grid.DefaultCellStyle.SelectionForeColor = [System.Drawing.Color]::White
 $grid.Font = New-Object System.Drawing.Font("Consolas",9)
 
+# SHARED FONT FOR ACTIVITY FEED ROWS
+$script:FeedFont = New-Object System.Drawing.Font(
+    "Consolas",
+    9,
+    [System.Drawing.FontStyle]::Bold
+)
+
 $columns = @(
     "RecordID",
     "DateTime",
@@ -1438,7 +1608,7 @@ function Add-BanNotification {
     $row = $grid.Rows[0]
 
     $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::Red
-    $row.DefaultCellStyle.Font = New-Object System.Drawing.Font("Consolas", 9, [System.Drawing.FontStyle]::Bold)
+    $row.DefaultCellStyle.Font = $script:FeedFont
 
     # ENFORCE FEED LIMIT
 
@@ -1448,6 +1618,7 @@ function Add-BanNotification {
 }
 
 # GENERAL SECURITY ACTIVITY FEED
+
 
 function Add-ActivityFeed {
     param(
@@ -1497,9 +1668,7 @@ function Add-ActivityFeed {
         }
     }
 
-    $row.DefaultCellStyle.Font = New-Object System.Drawing.Font(
-        "Consolas", 9, [System.Drawing.FontStyle]::Bold
-    )
+    $row.DefaultCellStyle.Font = $script:FeedFont
 
     while ($grid.Rows.Count -gt $script:FeedLimit) {
         $grid.Rows.RemoveAt($grid.Rows.Count - 1)
@@ -1690,19 +1859,23 @@ function Clear-AllBans {
 
         try {
 
-            $allFirewallRules = @(
-                Get-NetFirewallRule -ErrorAction Stop
-            )
+			$managedRules = @(
+				Get-NetFirewallRule `
+					-Group $FirewallGroup `
+					-ErrorAction Stop
+			)
 
-            $rules = @(
-                $allFirewallRules | Where-Object {
-                    $_.Group -eq $FirewallGroup
-                }
-            )
+            $rules = @($managedRules)
 
         }
         catch {
-            throw
+
+            if ($_.FullyQualifiedErrorId -like "NoMatchingRulesFound*") {
+                $rules = @()
+            }
+            else {
+                throw
+            }
         }
 
         $ruleCount = $rules.Count
@@ -1826,15 +1999,23 @@ function Add-TrustedIP {
 
         $ruleName = "Auto-IPBan-4625-$IP"
 
-        $allFirewallRules = @(
-            Get-NetFirewallRule -ErrorAction Stop
-        )
+		$matchingRules = @()
 
-        $matchingRules = @(
-            $allFirewallRules | Where-Object {
-                $_.Name -eq $ruleName
-            }
-        )
+		try {
+
+			$matchingRules = @(
+				Get-NetFirewallRule `
+					-Name $ruleName `
+					-ErrorAction Stop
+			)
+		}
+		catch {
+
+			if ($_.FullyQualifiedErrorId -notlike "NoMatchingRulesFound*") {
+				throw
+			}
+		}
+
 
         if ($matchingRules.Count -gt 0) {
             Remove-NetFirewallRule -InputObject $matchingRules -ErrorAction Stop
@@ -2130,24 +2311,27 @@ function Import-IPLists {
 
         try {
 
-            $allFirewallRules = @(
-                Get-NetFirewallRule -ErrorAction Stop
-            )
-
             $existingFirewallRules = @(
-                $allFirewallRules | Where-Object {
-                    $_.Name -like "AutoIPBan-4625-*"
-                }
+                Get-NetFirewallRule `
+                    -Name "Auto-IPBan-4625-*" `
+                    -ErrorAction Stop
             )
 
             Write-Log "AUTOBAN FIREWALL RULES FOUND FOR IMPORT: $($existingFirewallRules.Count)"
-
         }
         catch {
 
-            Write-Log "IMPORT FIREWALL INVENTORY ERROR: $_"
+            if ($_.FullyQualifiedErrorId -like "NoMatchingRulesFound*") {
 
-            throw
+                $existingFirewallRules = @()
+                Write-Log "NO EXISTING AUTOBAN FIREWALL RULES FOUND FOR IMPORT."
+
+            }
+            else {
+
+                Write-Log "IMPORT FIREWALL INVENTORY ERROR: $_"
+                throw
+            }
         }
 
 		$knownFirewallRules = @{}
@@ -3242,6 +3426,14 @@ try {
 
 	$script:InitialCatchUpPending = $true
 
+	# MEMORY RECOVERY SETTINGS
+
+	$script:MemoryRestartThresholdBytes = [long]4294967296
+	$script:RestartAfterClose = $false
+	
+	# STATE PRUNING INTERVAL
+	$script:LastStatePrune = (Get-Date).AddMinutes(-5)
+
 	# WINDOWS FORMS TIMER
 
 	$script:MonitorTimer = New-Object System.Windows.Forms.Timer
@@ -3250,6 +3442,61 @@ try {
     $script:MonitorTimer.Add_Tick({
 
 		try {
+
+			# CHECK PRIVATE MEMORY USAGE
+
+			$memoryProcess = [System.Diagnostics.Process]::GetCurrentProcess()
+
+			try {
+				$privateBytes = $memoryProcess.PrivateMemorySize64
+			}
+			finally {
+				$memoryProcess.Dispose()
+			}
+
+			if ($privateBytes -ge $script:MemoryRestartThresholdBytes) {
+
+				$memoryGB = [Math]::Round(
+					$privateBytes / 1GB, 2
+				)
+
+				Write-Log "MEMORY THRESHOLD REACHED: $memoryGB GB. BEGINNING GRACEFUL RESTART."
+
+				$script:Monitoring = $false
+				$script:MonitorTimer.Stop()
+
+				if (Save-State) {
+
+					Write-Log "MEMORY RECOVERY STATE SAVE SUCCESSFUL. CLOSING FOR RESTART."
+
+					$script:RestartAfterClose = $true
+
+					$form.Close()
+
+					return
+				}
+				else {
+
+					$script:StateSaveFailed = $true
+
+					$toggleButton.Text = "RESTART REQUIRED"
+					$toggleButton.Enabled = $false
+
+					$status.Text = "MEMORY RECOVERY SAVE FAILED"
+					$status.ForeColor = [System.Drawing.Color]::Red
+
+					Write-Log "CRITICAL: MEMORY RECOVERY SAVE FAILED. AUTOMATIC RESTART CANCELLED."
+
+					[System.Windows.Forms.MessageBox]::Show(
+						"AutoIPBan reached its memory recovery threshold, but could not save its state.`r`n`r`nMonitoring has been stopped. The last known good checkpoint has been preserved.",
+						"Memory Recovery Failure",
+						"OK",
+						"Error"
+					)
+
+					return
+				}
+			}
 
 			# UPDATE FIREWALL AUDIT COUNTDOWN
 
@@ -3494,116 +3741,142 @@ try {
 				$events = @()
 			}
 
+
 			# PROCESS EVENTS IN RECORD ID ORDER
 
 			$processedCount = 0
+			$batchCount = $events.Count
 
-			foreach ($event in $events) {
+			try {
 
-				$processedCount++
+				foreach ($event in $events) {
 
-				if (
-					$script:InitialCatchUpPending -and
-					($processedCount -eq 1 -or ($processedCount % 25) -eq 0)
-				) {
+					$processedCount++
 
-					$auditMessage.Text = (
-						"AUTOBAN INITIALIZING`r`n`r`n" +
-						"Catching up on Windows Security events...`r`n`r`n" +
-						"Processed $processedCount of $($events.Count) events in this batch.`r`n`r`n" +
-						"Please wait..."
-					)
+					if (
+						$script:InitialCatchUpPending -and
+						($processedCount -eq 1 -or ($processedCount % 25) -eq 0)
+					) {
 
-					$auditOverlay.Refresh()
-					$form.Refresh()
+						$auditMessage.Text = (
+							"AUTOBAN INITIALIZING`r`n`r`n" +
+							"Catching up on Windows Security events...`r`n`r`n" +
+							"Processed $processedCount of $batchCount events in this batch.`r`n`r`n" +
+							"Please wait..."
+						)
+
+						$auditOverlay.Refresh()
+						$form.Refresh()
+					}
+
+					Process-Event -Event $event
+
+					# CHECKPOINT EACH EVENT
+					$State.LastRecordId = [long]$event.RecordId
+
+					if (-not (Save-State)) {
+
+						$script:StateSaveFailed = $true
+						$script:Monitoring = $false
+
+						$script:MonitorTimer.Stop()
+
+						$toggleButton.Text = "RESTART REQUIRED"
+						$toggleButton.Enabled = $false
+
+						$status.Text = "STATE SAVE FAILED - RESTART REQUIRED"
+						$status.ForeColor = [System.Drawing.Color]::Red
+
+						Write-Log "CRITICAL: EVENT CHECKPOINT SAVE FAILED. MONITORING STOPPED. RESTART APPLICATION TO RECOVER."
+
+						[System.Windows.Forms.MessageBox]::Show(
+							"AutoIPBan could not save its event checkpoint.`r`n`r`nMonitoring has been stopped to prevent events from being skipped.`r`n`r`nPlease close and restart AutoIPBan.",
+							"Critical State Save Failure",
+							"OK",
+							"Error"
+						)
+
+						return
+					}
+
+					$stateChanged = $false
+					$guiChanged = $true
+				}
+			}
+			finally {
+
+				# RELEASE ALL WINDOWS SECURITY EVENT RECORDS
+
+				foreach ($eventRecord in $events) {
+
+					if ($null -ne $eventRecord) {
+						$eventRecord.Dispose()
+					}
 				}
 
-				Process-Event -Event $event
+				# RELEASE BATCH REFERENCES
 
-				# CHECKPOINT EACH EVENT.
-				# THIS PREVENTS A RESTART FROM REPROCESSING
-				# ALREADY-COMPLETED EVENTS.
-
-				$State.LastRecordId = [long]$event.RecordId
-
-				if (-not (Save-State)) {
-
-					$script:StateSaveFailed = $true
-					$script:Monitoring = $false
-
-					$script:MonitorTimer.Stop()
-
-					$toggleButton.Text = "RESTART REQUIRED"
-					$toggleButton.Enabled = $false
-
-					$status.Text = "STATE SAVE FAILED - RESTART REQUIRED"
-					$status.ForeColor = [System.Drawing.Color]::Red
-
-					Write-Log "CRITICAL: EVENT CHECKPOINT SAVE FAILED. MONITORING STOPPED. RESTART APPLICATION TO RECOVER."
-
-					[System.Windows.Forms.MessageBox]::Show(
-						"AutoIPBan could not save its event checkpoint.`r`n`r`nMonitoring has been stopped to prevent events from being skipped.`r`n`r`nPlease close and restart AutoIPBan.",
-						"Critical State Save Failure",
-						"OK",
-						"Error"
-					)
-
-					return
-				}
-
-				$stateChanged = $false
-				$guiChanged = $true
+				$event = $null
+				$eventRecord = $null
+				$events = $null
 			}
 			
 			# COMPLETE INITIAL SECURITY EVENT CATCH-UP
 
-			if ($script:InitialCatchUpPending -and $events.Count -eq 0) {
+			if ($script:InitialCatchUpPending -and $batchCount -eq 0) {
 
 				$script:InitialCatchUpPending = $false
-
 				$auditOverlay.Visible = $false
 
 				Write-Log "INITIAL SECURITY EVENT CATCH-UP COMPLETED."
 			}
 
-			# PRUNE EXPIRED FAILURE TIMESTAMPS
+			# PERIODIC STATE PRUNING
 
 			$now = Get-Date
-			$cutoff = $now.AddMinutes(-$WindowMinutes)
 
-			foreach ($ip in @($State.Failures.Keys)) {
+			if (($now - $script:LastStatePrune).TotalMinutes -ge 5) {
 
-				$oldCount = @($State.Failures[$ip]).Count
+				$script:LastStatePrune = $now
 
-				$State.Failures[$ip] = @(
-					$State.Failures[$ip] |
-					Where-Object { $_ -gt $cutoff }
+				# PRUNE EXPIRED FAILURE TIMESTAMPS
+
+				$cutoff = $now.AddMinutes(-$WindowMinutes)
+
+				foreach ($ip in @($State.Failures.Keys)) {
+
+					$oldCount = @($State.Failures[$ip]).Count
+
+					$State.Failures[$ip] = @(
+						$State.Failures[$ip] |
+						Where-Object { $_ -gt $cutoff }
+					)
+
+					if ($State.Failures[$ip].Count -ne $oldCount) {
+						$stateChanged = $true
+					}
+
+					if ($State.Failures[$ip].Count -eq 0) {
+
+						$State.Failures.Remove($ip)
+						$stateChanged = $true
+					}
+				}
+
+				# RETAIN LAST 30 DAYS OF BAN HISTORY
+
+				$historyCutoff = $now.AddDays(-$HistoryDays)
+
+				$oldHistoryCount = @($State.BanHistory).Count
+
+				$State.BanHistory = @(
+					$State.BanHistory |
+					Where-Object { $_.Date -ge $historyCutoff }
 				)
 
-				if ($State.Failures[$ip].Count -ne $oldCount) {
+				if ($State.BanHistory.Count -ne $oldHistoryCount) {
 					$stateChanged = $true
 				}
-
-				if ($State.Failures[$ip].Count -eq 0) {
-
-					$State.Failures.Remove($ip)
-					$stateChanged = $true
-				}
-			}
-
-			# RETAIN LAST 30 DAYS OF BAN HISTORY
-
-			$historyCutoff = (Get-Date).AddDays(-$HistoryDays)
-
-			$oldHistoryCount = @($State.BanHistory).Count
-
-			$State.BanHistory = @(
-				$State.BanHistory |
-				Where-Object { $_.Date -ge $historyCutoff }
-			)
-
-			if ($State.BanHistory.Count -ne $oldHistoryCount) {
-				$stateChanged = $true
 			}
 
 			# SAVE ONLY IF PRUNING OR MIGRATION CHANGED STATE
@@ -3643,11 +3916,20 @@ try {
 		$script:MonitorTimer.Stop()
 		$script:RuntimeTimer.Stop()
 
-		if (-not $script:StateSaveFailed) {
+		if ($script:RestartAfterClose) {
+
+			Write-Log "FINAL STATE SAVE SKIPPED: MEMORY RECOVERY STATE WAS ALREADY SAVED."
+
+		}
+		elseif (-not $script:StateSaveFailed) {
+
 			Save-State
+
 		}
 		else {
+
 			Write-Log "FINAL STATE SAVE SKIPPED: PREVIOUS CHECKPOINT SAVE FAILED. PRESERVING LAST KNOWN GOOD STATE."
+
 		}
 
 		Write-Log "AUTOBAN GUI SERVICE STOPPED."
@@ -3678,6 +3960,32 @@ try {
 		$script:InstanceMutex = $null
 	}
 
+	# AUTOMATIC MEMORY RECOVERY RESTART
+
+	if ($script:RestartAfterClose) {
+
+		try {
+
+			Write-Log "STARTING FRESH AUTOBAN PROCESS AFTER MEMORY RECOVERY."
+
+			Start-Process `
+				-FilePath (Join-Path $PSHOME "powershell.exe") `
+				-ArgumentList @(
+					"-NoProfile",
+					"-ExecutionPolicy",
+					"Bypass",
+					"-File",
+					"`"$PSCommandPath`""
+				) `
+				-WindowStyle Hidden
+
+		}
+		catch {
+
+			Write-Log "MEMORY RECOVERY RESTART FAILED: $_"
+
+		}
+	}
 }
 
 catch {
