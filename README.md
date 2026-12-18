@@ -21,6 +21,7 @@ Open PowerShell as Administrator and launch AutoIPBan by typing:
 ## Actions In Progress
 The program will display a screen similar to this whenever it is catching up on events, importing/exporting, an Audit is occurring, or a Clear All Bans is in progress. The screen will update as the action progresses and will return to the main menu when completed.
 <img width="1286" height="844" alt="image" src="https://github.com/user-attachments/assets/becb6e8a-e676-403f-b0ee-fcc832818b78" />
+
 <img width="1285" height="842" alt="image" src="https://github.com/user-attachments/assets/05f8ac11-3dae-469b-bae1-468a81a35702" />
 
 
